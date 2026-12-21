@@ -3,6 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Scene, { platterRadius } from "./Scene";
 import type { Spin } from "./Scene";
 import QueueBin from "./queue";
+import type { DiscLaunch } from "./queue";
 import { parseName } from "./parse";
 import { AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, pickFolder, scan } from "./tauri";
 import type { RawTrack } from "./tauri";
@@ -15,15 +16,292 @@ type Track = {
 type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
 type Graph = { ctx: AudioContext; an: AnalyserNode; anL: AnalyserNode; anR: AnalyserNode };
 type RepeatMode = "off" | "all" | "one";
+type Transfer = {
+  id: number;
+  trackId: string;
+  trackKey: string;
+  origin: DiscLaunch;
+  title: string;
+  artist: string;
+  targetX: number;
+  targetY: number;
+  targetSize: number;
+  phase: "fly" | "fade";
+};
 
 const AUDIO = /\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i;
 const SECS_PER_REV = 6; // dragging the record one full turn moves 6 seconds
 const SET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-/";
 const FLAP_MAX = 20;
+const PULL_MS = 260;
+const ARC_MS = 560;
+const FADE_MS = 180;
+const LAND_FALLBACK_MS = 650;
+
 const fmt = (s: number) => {
   if (!isFinite(s) || s < 0) s = 0;
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 };
+const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+/* ---------- flying vinyl disc (pull out of sleeve slot -> arc onto turntable spindle) ---------- */
+function drawVinylDisc(
+  c: HTMLCanvasElement,
+  title: string,
+  artist: string,
+  img: HTMLImageElement | null
+) {
+  const S = 512;
+  const cx = S / 2;
+  const cy = S / 2;
+  const labelR = 86;
+  c.width = S;
+  c.height = S;
+  const g = c.getContext("2d")!;
+  g.clearRect(0, 0, S, S);
+
+  // outer matte vinyl body
+  g.fillStyle = "#111110";
+  g.beginPath();
+  g.arc(cx, cy, 254, 0, Math.PI * 2);
+  g.fill();
+
+  // concentric micro-grooves + subtle silent track bands matching the turntable platter
+  const gaps = new Set([126, 168, 210]);
+  for (let r = labelR + 12; r < 248; r += 2) {
+    if (gaps.has(r) || gaps.has(r - 1)) {
+      g.strokeStyle = "#080808";
+      g.lineWidth = 1.6;
+    } else {
+      g.strokeStyle = r % 4 === 0 ? "#1b1b19" : "#131312";
+      g.lineWidth = 1;
+    }
+    g.beginPath();
+    g.arc(cx, cy, r, 0, Math.PI * 2);
+    g.stroke();
+  }
+
+  // crisp vinyl bevel edge
+  g.strokeStyle = "rgba(255,255,255,0.14)";
+  g.lineWidth = 2;
+  g.beginPath();
+  g.arc(cx, cy, 253, 0, Math.PI * 2);
+  g.stroke();
+
+  // center label (1/3 LP diameter)
+  g.save();
+  g.beginPath();
+  g.arc(cx, cy, labelR, 0, Math.PI * 2);
+  g.clip();
+  if (img && img.naturalWidth > 0) {
+    const ir = img.naturalWidth / img.naturalHeight;
+    let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight;
+    if (ir > 1) {
+      sw = img.naturalHeight;
+      sx = (img.naturalWidth - sw) / 2;
+    } else {
+      sh = img.naturalWidth;
+      sy = (img.naturalHeight - sh) / 2;
+    }
+    g.drawImage(img, sx, sy, sw, sh, cx - labelR, cy - labelR, labelR * 2, labelR * 2);
+  } else {
+    g.fillStyle = "#e8e7e3";
+    g.fillRect(cx - labelR, cy - labelR, labelR * 2, labelR * 2);
+    g.fillStyle = "#ff4f1f";
+    g.fillRect(cx - labelR, cy - 6, labelR * 2, 12);
+    g.fillStyle = "#171716";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.font = "700 18px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+    const shortT = (title.length > 14 ? title.slice(0, 13) + "…" : title).toUpperCase();
+    g.fillText(shortT, cx, cy - 30);
+    g.font = "500 12px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+    g.fillStyle = "rgba(23,23,22,0.7)";
+    const shortA = (artist.length > 18 ? artist.slice(0, 17) + "…" : artist).toUpperCase();
+    g.fillText(shortA, cx, cy + 32);
+  }
+  g.restore();
+
+  // subtle label rim & center spindle dot
+  g.strokeStyle = "rgba(23,23,22,0.28)";
+  g.lineWidth = 1.5;
+  g.beginPath();
+  g.arc(cx, cy, labelR, 0, Math.PI * 2);
+  g.stroke();
+
+  g.fillStyle = "#d0cfc9";
+  g.beginPath();
+  g.arc(cx, cy, 5.5, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = "#171716";
+  g.beginPath();
+  g.arc(cx, cy, 3.8, 0, Math.PI * 2);
+  g.fill();
+}
+
+function FlyingDisc({
+  transfer,
+  artUrl,
+  onLand,
+}: {
+  transfer: Transfer;
+  artUrl: string | null;
+  onLand: (id: number, trackId: string) => void;
+}) {
+  const maskRef = useRef<HTMLDivElement>(null);
+  const discWrapRef = useRef<HTMLDivElement>(null);
+  const spinRef = useRef<HTMLCanvasElement>(null);
+  const shadowRef = useRef<HTMLDivElement>(null);
+  const onLandRef = useRef(onLand);
+  const transferRef = useRef(transfer);
+  const spinDegRef = useRef(0);
+  const landedRef = useRef(false);
+  const [img, setImg] = useState<HTMLImageElement | null>(null);
+
+  onLandRef.current = onLand;
+  transferRef.current = transfer;
+
+  useEffect(() => {
+    if (!artUrl) {
+      setImg(null);
+      return;
+    }
+    let dead = false;
+    const el = new Image();
+    if (!artUrl.startsWith("blob:") && !artUrl.startsWith("data:")) el.crossOrigin = "anonymous";
+    el.onload = () => {
+      if (!dead) setImg(el);
+    };
+    el.src = artUrl;
+    return () => {
+      dead = true;
+    };
+  }, [artUrl]);
+
+  useEffect(() => {
+    if (!spinRef.current) return;
+    drawVinylDisc(spinRef.current, transfer.title, transfer.artist, img);
+  }, [transfer.id, transfer.title, transfer.artist, img]);
+
+  useEffect(() => {
+    landedRef.current = false;
+    spinDegRef.current = 0;
+    const start = performance.now();
+    let prev = start;
+    let raf = 0;
+
+    const frame = (now: number) => {
+      const tr = transferRef.current;
+      const dt = Math.min(0.05, (now - prev) / 1000);
+      prev = now;
+      const elapsed = now - start;
+
+      const wrap = discWrapRef.current;
+      const disc = spinRef.current;
+      const sh = shadowRef.current;
+      const mask = maskRef.current;
+      if (!wrap || !disc || !sh || !mask) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
+
+      const o = tr.origin;
+      const pullEndY = Math.min(o.y, o.slotTopY - 72);
+
+      let cx = o.x;
+      let cy = o.y;
+      let size = o.size;
+      let rotX = 0;
+      let lift = 0;
+      let shadowAlpha = 0;
+
+      if (elapsed < PULL_MS) {
+        // Phase 1: emerge straight out of the top slot behind the sleeve lip, tilting slightly forward
+        const p = Math.min(1, elapsed / PULL_MS);
+        const e = easeOutCubic(p);
+        cy = o.y + (pullEndY - o.y) * e;
+        rotX = -50 * e;
+        mask.style.height = `${Math.max(0, o.slotTopY)}px`;
+        shadowAlpha = 0;
+      } else if (elapsed < PULL_MS + ARC_MS) {
+        // Phase 2: mask lifts off, disc levels flat and glides along a weighted arc onto the spindle
+        const p = Math.min(1, (elapsed - PULL_MS) / ARC_MS);
+        const e = easeInOutCubic(p);
+
+        const p0x = o.x;
+        const p0y = pullEndY;
+        const p2x = tr.targetX;
+        const p2y = tr.targetY;
+        const cpx = (p0x + p2x) * 0.5;
+        const cpy = Math.min(p0y, p2y) - 64;
+
+        const omt = 1 - e;
+        cx = omt * omt * p0x + 2 * omt * e * cpx + e * e * p2x;
+        cy = omt * omt * p0y + 2 * omt * e * cpy + e * e * p2y;
+
+        size = o.size + (tr.targetSize - o.size) * e;
+        rotX = -50 * (1 - easeOutCubic(Math.min(1, p / 0.65)));
+        lift = Math.sin(p * Math.PI); // peaks mid-flight for elevation & shadow separation
+        spinDegRef.current += (40 + 160 * e) * dt;
+        mask.style.height = "100%";
+        shadowAlpha = Math.min(1, p * 4) * (0.3 * lift + 0.16 * (1 - lift));
+      } else {
+        // Phase 3: seated dead-center at 33.3 RPM while Scene.tsx takes over and fades this overlay out
+        const settleT = Math.min(1, (elapsed - (PULL_MS + ARC_MS)) / 90);
+        cx = tr.targetX;
+        cy = tr.targetY;
+        size = tr.targetSize * (1 + 0.02 * (1 - easeOutCubic(settleT)));
+        rotX = 0;
+        lift = 0;
+        spinDegRef.current += 200 * dt; // 33.3 RPM
+        mask.style.height = "100%";
+        shadowAlpha = 0.16;
+
+        if (!landedRef.current) {
+          landedRef.current = true;
+          onLandRef.current(tr.id, tr.trackId);
+        }
+      }
+
+      const drawScale = 1 + 0.08 * lift;
+      const drawnSize = size * drawScale;
+      const r = drawnSize / 2;
+
+      wrap.style.width = `${drawnSize}px`;
+      wrap.style.height = `${drawnSize}px`;
+      wrap.style.transform = `translate3d(${cx - r}px, ${cy - r}px, 0) perspective(900px) rotateX(${rotX}deg)`;
+
+      disc.style.transform = `rotate(${spinDegRef.current}deg)`;
+
+      const shOffX = 3 + 26 * lift;
+      const shOffY = 4 + 34 * lift;
+      const shBlur = 6 + 20 * lift;
+      sh.style.width = `${drawnSize}px`;
+      sh.style.height = `${drawnSize}px`;
+      sh.style.opacity = String(shadowAlpha);
+      sh.style.filter = `blur(${shBlur}px)`;
+      sh.style.transform = `translate3d(${cx - r + shOffX}px, ${cy - r + shOffY}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${0.99 + 0.04 * lift})`;
+
+      raf = requestAnimationFrame(frame);
+    };
+
+    raf = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(raf);
+  }, [transfer.id]);
+
+  return (
+    <div className={"fly-layer" + (transfer.phase === "fade" ? " fade" : "")}>
+      <div ref={maskRef} className="fly-mask">
+        <div ref={shadowRef} className="fly-shadow" />
+        <div ref={discWrapRef} className="fly-disc-wrap">
+          <canvas ref={spinRef} className="fly-disc" />
+          <div className="fly-sheen" />
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /* ---------- split-flap (track index + short title only) ---------- */
 function Cell({ ch, delay }: { ch: string; delay: number }) {
@@ -270,6 +548,8 @@ export default function App() {
   const [arts, setArts] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
   const [edit, setEdit] = useState<{ artist: string; title: string; feat: string } | null>(null);
+  const [transfer, setTransfer] = useState<Transfer | null>(null);
+  const [sceneHoldNull, setSceneHoldNull] = useState(false);
 
   const audio = useMemo(() => new Audio(), []);
   const graph = useRef<Graph | null>(null);
@@ -286,9 +566,17 @@ export default function App() {
   const curUrl = useRef<string | null>(null);
   const seatToken = useRef(0);
   const curRef = useRef<Track | undefined>(undefined);
+  const queueRef = useRef<Track[]>([]);
+  const transferRef = useRef<Transfer | null>(null);
+  const transferSeq = useRef(0);
+  const landFallbackTimer = useRef(0);
+  const fadeRemoveTimer = useRef(0);
+  const finishFadeRef = useRef(() => {});
 
   const cur = queue[idx];
   curRef.current = cur;
+  queueRef.current = queue;
+  transferRef.current = transfer;
   const R = platterRadius(win.w, win.h);
   const scale = Math.max(0.9, Math.min(1.7, Math.min(win.w, win.h) / 820));
 
@@ -313,6 +601,90 @@ export default function App() {
     const t = setTimeout(() => setNote(""), 4000);
     return () => clearTimeout(t);
   }, [note]);
+  useEffect(() => () => {
+    clearTimeout(landFallbackTimer.current);
+    clearTimeout(fadeRemoveTimer.current);
+  }, []);
+
+  /* ----- transfer overlay coordination ----- */
+  const cancelTransfer = () => {
+    transferSeq.current++;
+    clearTimeout(landFallbackTimer.current);
+    clearTimeout(fadeRemoveTimer.current);
+    setSceneHoldNull(false);
+    setTransfer(null);
+  };
+
+  const triggerFadeOut = (id: number) => {
+    clearTimeout(landFallbackTimer.current);
+    setTransfer((curTr) => {
+      if (!curTr || curTr.id !== id || curTr.phase === "fade") return curTr;
+      clearTimeout(fadeRemoveTimer.current);
+      fadeRemoveTimer.current = window.setTimeout(() => {
+        setTransfer((t2) => (t2 && t2.id === id ? null : t2));
+      }, FADE_MS + 30);
+      return { ...curTr, phase: "fade" };
+    });
+  };
+
+  finishFadeRef.current = () => {
+    const tr = transferRef.current;
+    if (tr) triggerFadeOut(tr.id);
+  };
+
+  const handleExtractStart = (i: number) => {
+    const t = queueRef.current[i];
+    if (!t) return;
+    clearTimeout(landFallbackTimer.current);
+    clearTimeout(fadeRemoveTimer.current);
+    ensureGraph();
+    wantPlay.current = true;
+    audio.pause();
+    setPlaying(true);
+    setSceneHoldNull(true); // clear previous disc off the platter right as the new disc pulls out
+    ensureArt(t, true);
+  };
+
+  const handleDiscLaunch = (i: number, origin: DiscLaunch) => {
+    const t = queueRef.current[i];
+    if (!t || t.id !== origin.trackId) {
+      setSceneHoldNull(false);
+      return;
+    }
+    const ti = info(t);
+    const id = ++transferSeq.current;
+    clearTimeout(landFallbackTimer.current);
+    clearTimeout(fadeRemoveTimer.current);
+    setTransfer({
+      id,
+      trackId: t.id,
+      trackKey: t.key,
+      origin,
+      title: ti.title,
+      artist: ti.artist,
+      targetX: win.w / 2,
+      targetY: win.h / 2,
+      targetSize: R * 1.8,
+      phase: "fly",
+    });
+  };
+
+  const handleDiscLand = (id: number, trackId: string) => {
+    if (transferRef.current?.id !== id) return;
+    const nextIdx = queueRef.current.findIndex((t) => t.id === trackId);
+    setSceneHoldNull(false);
+    if (nextIdx >= 0) {
+      setIdx(nextIdx);
+      setPlaying(true);
+    } else {
+      triggerFadeOut(id);
+      return;
+    }
+    clearTimeout(landFallbackTimer.current);
+    landFallbackTimer.current = window.setTimeout(() => {
+      triggerFadeOut(id);
+    }, LAND_FALLBACK_MS);
+  };
 
   /* ----- audio graph ----- */
   const ensureGraph = () => {
@@ -353,6 +725,7 @@ export default function App() {
   };
   const toggle = () => cur && (playing ? pause() : play());
   const next = () => {
+    cancelTransfer();
     if (repeat === "one" && cur) {
       audio.currentTime = 0;
       audio.play().catch(() => {});
@@ -365,10 +738,15 @@ export default function App() {
       audio.currentTime = 0;
     }
   };
-  const prev = () => (audio.currentTime > 3 || idx === 0 ? (audio.currentTime = 0) : setIdx(idx - 1));
+  const prev = () => {
+    cancelTransfer();
+    if (audio.currentTime > 3 || idx === 0) audio.currentTime = 0;
+    else setIdx(idx - 1);
+  };
 
   // called when the new disc has landed on the platter
   seated.current = async () => {
+    finishFadeRef.current();
     const t = cur;
     if (!t) return;
     const token = ++seatToken.current;
@@ -480,6 +858,7 @@ export default function App() {
 
   /* ----- loading ----- */
   const startAlbum = (tracks: Track[]) => {
+    cancelTransfer();
     ensureGraph();
     wantPlay.current = true;
     audio.pause();
@@ -543,10 +922,12 @@ export default function App() {
     setIdx(Math.max(0, a.findIndex((t) => t.id === id)));
   };
   const removeAt = (i: number) => {
+    if (transferRef.current?.trackId === queue[i]?.id) cancelTransfer();
     setQueue(queue.filter((_, k) => k !== i));
     if (i < idx) setIdx(idx - 1);
   };
   const jump = (i: number) => {
+    cancelTransfer();
     ensureGraph();
     wantPlay.current = true;
     setPlaying(true);
@@ -583,6 +964,7 @@ export default function App() {
   };
   const clearUpcoming = () => {
     if (!cur) return;
+    cancelTransfer();
     setQueue([cur]);
     setIdx(0);
     setNote("Cleared upcoming tracks.");
@@ -659,17 +1041,19 @@ export default function App() {
   }, [lib, q]);
 
   const shownTitle = ci?.title ?? "";
+  const sceneTrackKey = sceneHoldNull || !cur ? null : cur.id + ":" + nonce;
+
   return (
     <div className="app" style={{ ["--R" as string]: R + "px", ["--s" as string]: scale }}>
       <input ref={fileIn} type="file" multiple hidden onChange={loadViaInput} {...({ webkitdirectory: "" } as object)} />
 
-      <div className={"pane listen" + (view === "library" ? " away" : "")}>
+      <div className={"pane listen" + (view === "library" ? " away" : "") + (tray ? " tray-open" : "")}>
         <Scene
           active={view === "listen"}
           spin={spin}
           playing={playing}
-          trackKey={cur ? cur.id + ":" + nonce : null}
-          art={cur ? arts[cur.key] ?? null : null}
+          trackKey={sceneTrackKey}
+          art={cur && !sceneHoldNull ? arts[cur.key] ?? null : null}
           artist={ci?.artist ?? ""}
           title={shownTitle}
           onSeated={() => seated.current()}
@@ -739,9 +1123,13 @@ export default function App() {
           arts={arts}
           repeat={repeat}
           liveFrac={liveFrac}
+          activeOnPlatterId={!sceneHoldNull && cur ? cur.id : null}
+          flyingId={transfer?.trackId ?? null}
           info={(t) => info(t as Track)}
           fmt={fmt}
           onJump={jump}
+          onExtractStart={handleExtractStart}
+          onLaunch={handleDiscLaunch}
           onRemove={removeAt}
           onReorder={reorder}
           onShuffle={shuffleUpcoming}
@@ -749,6 +1137,15 @@ export default function App() {
           onClear={clearUpcoming}
         />
       </div>
+
+      {transfer && (
+        <FlyingDisc
+          key={transfer.id}
+          transfer={transfer}
+          artUrl={arts[transfer.trackKey] ?? null}
+          onLand={handleDiscLand}
+        />
+      )}
 
       <div className={"pane library" + (view === "library" ? " in" : "")}>
         <header className="libhead">
