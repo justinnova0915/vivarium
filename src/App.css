@@ -169,25 +169,21 @@ button, input { font: inherit; color: inherit; }
 .empty { opacity: 0.6; }
 .empty.mid { position: absolute; left: 0; right: 0; top: 50%; text-align: center; }
 
-/* queue -> turntable flying vinyl disc overlay */
+/* queue -> turntable flying vinyl disc overlay (GPU transform/opacity/clip-path only) */
 .fly-layer {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 20;
   opacity: 1;
-  transition: opacity 0.18s ease-out;
+  transition: opacity 0.1s linear;
 }
 .fly-layer.fade {
   opacity: 0;
 }
 .fly-mask {
   position: fixed;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 100%;
-  overflow: hidden;
+  inset: 0;
   pointer-events: none;
 }
 .fly-shadow {
@@ -195,7 +191,13 @@ button, input { font: inherit; color: inherit; }
   left: 0;
   top: 0;
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(23, 23, 22, 0.85) 0%, rgba(23, 23, 22, 0.55) 60%, rgba(23, 23, 22, 0) 100%);
+  background: radial-gradient(
+    circle,
+    rgba(23, 23, 22, 0.56) 0%,
+    rgba(23, 23, 22, 0.44) 68%,
+    rgba(23, 23, 22, 0.14) 84%,
+    rgba(23, 23, 22, 0) 98%
+  );
   transform-origin: 50% 50%;
   will-change: transform, opacity;
   pointer-events: none;
@@ -219,19 +221,19 @@ button, input { font: inherit; color: inherit; }
   position: absolute;
   inset: 0;
   border-radius: 50%;
+  opacity: 0.16;
   background: conic-gradient(
-    from 300deg,
-    rgba(255, 255, 255, 0) 0deg,
-    rgba(255, 255, 255, 0.14) 22deg,
-    rgba(255, 255, 255, 0) 56deg,
-    rgba(255, 255, 255, 0) 170deg,
-    rgba(255, 255, 255, 0.12) 202deg,
-    rgba(255, 255, 255, 0) 236deg,
-    rgba(255, 255, 255, 0) 360deg
+    from 90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.5) 8%,
+    rgba(255, 255, 255, 0) 16%,
+    rgba(255, 255, 255, 0) 50%,
+    rgba(255, 255, 255, 0.5) 58%,
+    rgba(255, 255, 255, 0) 66%,
+    rgba(255, 255, 255, 0) 100%
   );
-  -webkit-mask-image: radial-gradient(circle, transparent 0 34%, #000 34.5% 100%);
-  mask-image: radial-gradient(circle, transparent 0 34%, #000 34.5% 100%);
-  mix-blend-mode: screen;
+  -webkit-mask-image: radial-gradient(circle, transparent 0 30%, #000 30.5% 99.5%, transparent 100%);
+  mask-image: radial-gradient(circle, transparent 0 30%, #000 30.5% 99.5%, transparent 100%);
   pointer-events: none;
 }
 

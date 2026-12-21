@@ -10,6 +10,7 @@ const PLATTER_TOP = -9;
 const LIFT = 170;
 const RPM = (100 / 3) * (Math.PI / 30); // 33 1/3 rpm in rad/s
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const easeIn = (t: number) => t * t * t;
 const out = (t: number) => 1 - Math.pow(1 - t, 3);
 
 /* ---------- textures ---------- */
@@ -20,7 +21,8 @@ function grooveTex() {
   g.fillStyle = "#101010";
   g.fillRect(0, 0, 1024, 1024);
   for (let r = 190; r < 500; r += 2.2) {
-    g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * Math.random()})`;
+    const h = Math.abs(Math.sin(r * 12.9898) * 43758.5453) % 1;
+    g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * h})`;
     g.beginPath();
     g.arc(512, 512, r, 0, 7);
     g.stroke();
@@ -123,8 +125,10 @@ function useTex(url: string | null) {
       return;
     }
     let dead = false;
+    let loaded: THREE.Texture | null = null;
     new THREE.TextureLoader().load(url, (tex) => {
       if (dead) return tex.dispose();
+      loaded = tex;
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 8;
       const im = tex.image as HTMLImageElement;
@@ -136,6 +140,7 @@ function useTex(url: string | null) {
     });
     return () => {
       dead = true;
+      if (loaded) loaded.dispose();
     };
   }, [url]);
   return t;
@@ -145,6 +150,7 @@ type WorldProps = {
   spin: React.MutableRefObject<Spin>;
   playing: boolean;
   trackKey: string | null;
+  instantSeatKey?: string | null;
   art: string | null;
   artist: string;
   title: string;
@@ -167,6 +173,9 @@ function Faceplate({ R }: { R: number }) {
     s.holes.push(hole);
     return new THREE.ExtrudeGeometry(s, { depth: DEPTH, bevelEnabled: false, curveSegments: 160 });
   }, [size.width, size.height, R]);
+
+  useEffect(() => () => geo.dispose(), [geo]);
+
   return (
     <group>
       <mesh geometry={geo} position={[0, 0, -DEPTH]} castShadow receiveShadow>
@@ -189,17 +198,30 @@ function Faceplate({ R }: { R: number }) {
   );
 }
 
-function Deck({ R, spin, playing, trackKey, art, artist, title, onSeated }: WorldProps & { R: number }) {
+function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, onSeated }: WorldProps & { R: number }) {
   const plat = useRef<THREE.Group>(null!);
   const lift = useRef<THREE.Group>(null!);
   const rot = useRef<THREE.Group>(null!);
   const label = useRef<THREE.MeshStandardMaterial>(null!);
-  const s = useRef({ key: null as string | null, phase: "idle" as "idle" | "lift" | "drop", t: 0, has: false });
+  const s = useRef({
+    key: null as string | null,
+    phase: "idle" as "idle" | "lift" | "drop" | "eject",
+    t: 0,
+    has: false,
+  });
   const tex = useMemo(grooveTex, []);
   const sheen = useMemo(sheenTex, []);
   const pTex = useMemo(platterTex, []);
   const artTex = useTex(art);
   const txtTex = useMemo(() => labelTex(artist, title), [artist, title]);
+
+  useEffect(() => () => {
+    tex.dispose();
+    sheen.dispose();
+    pTex.dispose();
+  }, [tex, sheen, pTex]);
+
+  useEffect(() => () => txtTex.dispose(), [txtTex]);
 
   const Rd = R * 0.9;
   const platR = R * 0.985;
@@ -208,14 +230,19 @@ function Deck({ R, spin, playing, trackKey, art, artist, title, onSeated }: Worl
   useFrame((_, dtRaw) => {
     const dt = Math.min(dtRaw, 0.05);
     const st = s.current;
+    let justSeated = false;
 
     if (trackKey !== st.key) {
       st.key = trackKey;
       st.t = 0;
       if (trackKey === null) {
-        st.has = false;
+        st.phase = st.has ? "eject" : "idle";
+      } else if (instantSeatKey && trackKey === instantSeatKey) {
+        // Disc already flew in via FlyingDisc overlay — land flush at z=0 with matching spin angle
+        st.has = true;
         st.phase = "idle";
-      } else if (st.has) {
+        justSeated = true;
+      } else if (st.has && st.phase !== "eject") {
         st.phase = "lift"; // old disc pops off first
       } else {
         st.has = true;
@@ -223,12 +250,27 @@ function Deck({ R, spin, playing, trackKey, art, artist, title, onSeated }: Worl
       }
     }
 
-    let z = 0, tilt = 0;
-    if (st.phase === "lift") {
+    let x = 0, y = 0, z = 0, tilt = 0, sc = 1;
+    if (st.phase === "eject") {
+      st.t += dt / 0.34;
+      const p = Math.min(st.t, 1);
+      const k = easeIn(p);
+      y = k * (R * 2.5);
+      z = Math.min(p * 1.4, 1) * 14;
+      sc = 1 + Math.min(p * 1.4, 1) * 0.015;
+      if (st.t >= 1) {
+        st.has = false;
+        st.phase = "idle";
+        y = 0;
+        z = 0;
+        sc = 1;
+      }
+    } else if (st.phase === "lift") {
       st.t += dt / 0.5;
       const k = ease(Math.min(st.t, 1));
       z = k * LIFT;
       tilt = k * 0.18;
+      sc = 1 + (z / LIFT) * 0.06;
       if (st.t >= 1) {
         spin.current.angle = 0;
         st.phase = "drop";
@@ -239,15 +281,16 @@ function Deck({ R, spin, playing, trackKey, art, artist, title, onSeated }: Worl
       const k = out(Math.min(st.t, 1));
       z = (1 - k) * LIFT;
       tilt = (1 - k) * 0.18;
+      sc = 1 + (z / LIFT) * 0.06;
       if (st.t >= 1) {
         st.phase = "idle";
-        onSeated();
+        justSeated = true;
       }
     }
 
-    // label shows real art when we have it, otherwise the plain typeset label
+    // Keep the old disc's label intact while it lifts or ejects off the platter
     const want = artTex ?? txtTex;
-    if (st.has && st.phase !== "lift" && label.current.map !== want) {
+    if (st.has && st.phase !== "lift" && st.phase !== "eject" && label.current.map !== want) {
       label.current.map = want;
       label.current.needsUpdate = true;
     }
@@ -258,11 +301,13 @@ function Deck({ R, spin, playing, trackKey, art, artist, title, onSeated }: Worl
     if (!sp.scrubbing) sp.angle += sp.speed * dt;
 
     lift.current.visible = st.has;
-    lift.current.position.z = base + z;
+    lift.current.position.set(x, y, base + z);
     lift.current.rotation.x = tilt;
-    lift.current.scale.setScalar(1 + (z / LIFT) * 0.06);
+    lift.current.scale.setScalar(sc);
     rot.current.rotation.z = -sp.angle;
     plat.current.rotation.z = -sp.angle;
+
+    if (justSeated) onSeated();
   });
 
   return (
@@ -324,7 +369,7 @@ function World(p: WorldProps) {
         position={[-300, 400, 300]}
         intensity={3.1}
         castShadow
-        shadow-mapSize={[4096, 4096]}
+        shadow-mapSize={[2048, 2048]}
         shadow-bias={-0.0004}
         shadow-normalBias={0.6}
         shadow-camera-left={-b}

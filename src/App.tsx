@@ -33,9 +33,10 @@ const AUDIO = /\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i;
 const SECS_PER_REV = 6; // dragging the record one full turn moves 6 seconds
 const SET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-/";
 const FLAP_MAX = 20;
+const RPM = (100 / 3) * (Math.PI / 30); // matches Scene.tsx 33 1/3 rpm in rad/s
 const PULL_MS = 260;
-const ARC_MS = 560;
-const FADE_MS = 180;
+const ARC_MS = 540;
+const FADE_MS = 100;
 const LAND_FALLBACK_MS = 650;
 
 const fmt = (s: number) => {
@@ -45,51 +46,75 @@ const fmt = (s: number) => {
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
 const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
-/* ---------- flying vinyl disc (pull out of sleeve slot -> arc onto turntable spindle) ---------- */
+function drawArcText(g: CanvasRenderingContext2D, text: string, cx: number, cy: number, r: number, mid: number, bottom: boolean) {
+  let chars = [...text];
+  const width = (cs: string[]) => cs.reduce((a, ch) => a + g.measureText(ch).width, 0) / r;
+  while (chars.length > 3 && width(chars) > 2.5) chars = [...chars.slice(0, -2), "…"];
+  const w = chars.map((ch) => g.measureText(ch).width);
+  let a = bottom ? mid + width(chars) / 2 : mid - width(chars) / 2;
+  chars.forEach((ch, i) => {
+    const half = w[i] / 2 / r;
+    a += bottom ? -half : half;
+    g.save();
+    g.translate(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    g.rotate(a + (bottom ? -Math.PI / 2 : Math.PI / 2));
+    g.fillText(ch, 0, 0);
+    g.restore();
+    a += bottom ? -half : half;
+  });
+}
+
+/* ---------- flying vinyl disc matching Scene.tsx proportions & textures 1:1 ---------- */
 function drawVinylDisc(
   c: HTMLCanvasElement,
   title: string,
   artist: string,
-  img: HTMLImageElement | null
+  img: HTMLImageElement | null,
+  targetSize: number
 ) {
-  const S = 512;
+  const S = 1024;
   const cx = S / 2;
   const cy = S / 2;
-  const labelR = 86;
+  const grooveScale = 0.995;
+  const labelR = cx * 0.3; // exact match to Scene.tsx Rd * 0.3
+  const spindleR = Math.max(4, (4 / Math.max(40, targetSize / 2)) * cx);
+
   c.width = S;
   c.height = S;
   const g = c.getContext("2d")!;
   g.clearRect(0, 0, S, S);
 
-  // outer matte vinyl body
-  g.fillStyle = "#111110";
+  // outer disc cylinder edge
+  g.fillStyle = "#101010";
   g.beginPath();
-  g.arc(cx, cy, 254, 0, Math.PI * 2);
+  g.arc(cx, cy, cx, 0, Math.PI * 2);
   g.fill();
 
-  // concentric micro-grooves + subtle silent track bands matching the turntable platter
-  const gaps = new Set([126, 168, 210]);
-  for (let r = labelR + 12; r < 248; r += 2) {
-    if (gaps.has(r) || gaps.has(r - 1)) {
-      g.strokeStyle = "#080808";
-      g.lineWidth = 1.6;
-    } else {
-      g.strokeStyle = r % 4 === 0 ? "#1b1b19" : "#131312";
-      g.lineWidth = 1;
-    }
+  // concentric micro-grooves + silent track gaps matching Scene.tsx grooveTex()
+  for (let r = 190; r < 500; r += 2.2) {
+    const h = Math.abs(Math.sin(r * 12.9898) * 43758.5453) % 1;
+    g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * h})`;
+    g.lineWidth = 1;
     g.beginPath();
-    g.arc(cx, cy, r, 0, Math.PI * 2);
+    g.arc(cx, cy, r * grooveScale, 0, Math.PI * 2);
+    g.stroke();
+  }
+  g.strokeStyle = "rgba(0,0,0,0.8)";
+  g.lineWidth = 5;
+  for (const r of [300, 365, 435]) {
+    g.beginPath();
+    g.arc(cx, cy, r * grooveScale, 0, Math.PI * 2);
     g.stroke();
   }
 
-  // crisp vinyl bevel edge
-  g.strokeStyle = "rgba(255,255,255,0.14)";
-  g.lineWidth = 2;
+  // subtle outer rim band matching Scene.tsx ringGeometry [Rd*0.982, Rd*0.995]
+  g.strokeStyle = "#2a2a2a";
+  g.lineWidth = cx * (0.995 - 0.982);
   g.beginPath();
-  g.arc(cx, cy, 253, 0, Math.PI * 2);
+  g.arc(cx, cy, cx * ((0.995 + 0.982) / 2), 0, Math.PI * 2);
   g.stroke();
 
-  // center label (1/3 LP diameter)
+  // center label (exact Rd * 0.3 radius, square centre-crop or typeset fallback)
   g.save();
   g.beginPath();
   g.arc(cx, cy, labelR, 0, Math.PI * 2);
@@ -106,47 +131,37 @@ function drawVinylDisc(
     }
     g.drawImage(img, sx, sy, sw, sh, cx - labelR, cy - labelR, labelR * 2, labelR * 2);
   } else {
-    g.fillStyle = "#e8e7e3";
+    g.fillStyle = "#ecebe6";
     g.fillRect(cx - labelR, cy - labelR, labelR * 2, labelR * 2);
-    g.fillStyle = "#ff4f1f";
-    g.fillRect(cx - labelR, cy - 6, labelR * 2, 12);
     g.fillStyle = "#171716";
     g.textAlign = "center";
     g.textBaseline = "middle";
-    g.font = "700 18px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    const shortT = (title.length > 14 ? title.slice(0, 13) + "…" : title).toUpperCase();
-    g.fillText(shortT, cx, cy - 30);
-    g.font = "500 12px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.fillStyle = "rgba(23,23,22,0.7)";
-    const shortA = (artist.length > 18 ? artist.slice(0, 17) + "…" : artist).toUpperCase();
-    g.fillText(shortA, cx, cy + 32);
+    const fScale = labelR / 256;
+    g.font = `600 ${30 * fScale}px 'Helvetica Neue', Arial, sans-serif`;
+    drawArcText(g, title, cx, cy, 190 * fScale, -Math.PI / 2, false);
+    if (artist) {
+      g.font = `400 ${26 * fScale}px 'Helvetica Neue', Arial, sans-serif`;
+      drawArcText(g, artist, cx, cy, 190 * fScale, Math.PI / 2, true);
+    }
   }
   g.restore();
 
-  // subtle label rim & center spindle dot
-  g.strokeStyle = "rgba(23,23,22,0.28)";
-  g.lineWidth = 1.5;
+  // matte platter spindle matching Scene.tsx (#e8e7e3, radius 4px)
+  g.fillStyle = "#e8e7e3";
   g.beginPath();
-  g.arc(cx, cy, labelR, 0, Math.PI * 2);
-  g.stroke();
-
-  g.fillStyle = "#d0cfc9";
-  g.beginPath();
-  g.arc(cx, cy, 5.5, 0, Math.PI * 2);
-  g.fill();
-  g.fillStyle = "#171716";
-  g.beginPath();
-  g.arc(cx, cy, 3.8, 0, Math.PI * 2);
+  g.arc(cx, cy, spindleR, 0, Math.PI * 2);
   g.fill();
 }
 
 function FlyingDisc({
   transfer,
   artUrl,
+  spin,
   onLand,
 }: {
   transfer: Transfer;
   artUrl: string | null;
+  spin: React.MutableRefObject<Spin>;
   onLand: (id: number, trackId: string) => void;
 }) {
   const maskRef = useRef<HTMLDivElement>(null);
@@ -155,12 +170,19 @@ function FlyingDisc({
   const shadowRef = useRef<HTMLDivElement>(null);
   const onLandRef = useRef(onLand);
   const transferRef = useRef(transfer);
-  const spinDegRef = useRef(0);
+  const spinRefObj = useRef(spin);
+  const spinRadRef = useRef(0);
   const landedRef = useRef(false);
   const [img, setImg] = useState<HTMLImageElement | null>(null);
 
   onLandRef.current = onLand;
   transferRef.current = transfer;
+  spinRefObj.current = spin;
+
+  const baseSize = transfer.targetSize;
+  const shadowSize = baseSize * 1.18;
+  const half = baseSize / 2;
+  const shHalf = shadowSize / 2;
 
   useEffect(() => {
     if (!artUrl) {
@@ -181,15 +203,34 @@ function FlyingDisc({
 
   useEffect(() => {
     if (!spinRef.current) return;
-    drawVinylDisc(spinRef.current, transfer.title, transfer.artist, img);
-  }, [transfer.id, transfer.title, transfer.artist, img]);
+    drawVinylDisc(spinRef.current, transfer.title, transfer.artist, img, transfer.targetSize);
+  }, [transfer.id, transfer.title, transfer.artist, transfer.targetSize, img]);
 
   useEffect(() => {
     landedRef.current = false;
-    spinDegRef.current = 0;
+    spinRadRef.current = 0;
     const start = performance.now();
     let prev = start;
     let raf = 0;
+
+    // Precompute Phase 1 exit tilt so the disc clears the slot opening without popping at Phase 2
+    const o0 = transferRef.current.origin;
+    const rOrigin = o0.size / 2;
+    const projBottom = (deg: number) => {
+      const rad = (deg * Math.PI) / 180;
+      return rOrigin * Math.cos(rad) * (900 / (900 + rOrigin * Math.sin(rad)));
+    };
+    const projTop = (deg: number) => {
+      const rad = (deg * Math.PI) / 180;
+      return rOrigin * Math.cos(rad) * (900 / (900 - rOrigin * Math.sin(rad)));
+    };
+    let pullTilt = 46;
+    let pullEndY = o0.slotTopY - projBottom(pullTilt) - 4;
+    if (pullEndY - projTop(pullTilt) < 14) {
+      pullTilt = 60;
+      pullEndY = Math.max(projTop(pullTilt) + 12, o0.slotTopY - projBottom(pullTilt) - 2);
+    }
+    const initClipBottom = Math.max(0, window.innerHeight - o0.slotTopY);
 
     const frame = (now: number) => {
       const tr = transferRef.current;
@@ -207,8 +248,6 @@ function FlyingDisc({
       }
 
       const o = tr.origin;
-      const pullEndY = Math.min(o.y, o.slotTopY - 72);
-
       let cx = o.x;
       let cy = o.y;
       let size = o.size;
@@ -217,15 +256,15 @@ function FlyingDisc({
       let shadowAlpha = 0;
 
       if (elapsed < PULL_MS) {
-        // Phase 1: emerge straight out of the top slot behind the sleeve lip, tilting slightly forward
+        // Phase 1: pull straight up out of the sleeve opening behind the lip clip
         const p = Math.min(1, elapsed / PULL_MS);
         const e = easeOutCubic(p);
         cy = o.y + (pullEndY - o.y) * e;
-        rotX = -50 * e;
-        mask.style.height = `${Math.max(0, o.slotTopY)}px`;
+        rotX = -pullTilt * e;
+        mask.style.clipPath = `inset(0px 0px ${initClipBottom}px 0px)`;
         shadowAlpha = 0;
       } else if (elapsed < PULL_MS + ARC_MS) {
-        // Phase 2: mask lifts off, disc levels flat and glides along a weighted arc onto the spindle
+        // Phase 2: lift off cleanly along a smooth arc and spin up to 33.3 RPM
         const p = Math.min(1, (elapsed - PULL_MS) / ARC_MS);
         const e = easeInOutCubic(p);
 
@@ -241,47 +280,45 @@ function FlyingDisc({
         cy = omt * omt * p0y + 2 * omt * e * cpy + e * e * p2y;
 
         size = o.size + (tr.targetSize - o.size) * e;
-        rotX = -50 * (1 - easeOutCubic(Math.min(1, p / 0.65)));
-        lift = Math.sin(p * Math.PI); // peaks mid-flight for elevation & shadow separation
-        spinDegRef.current += (40 + 160 * e) * dt;
-        mask.style.height = "100%";
-        shadowAlpha = Math.min(1, p * 4) * (0.3 * lift + 0.16 * (1 - lift));
+        rotX = -pullTilt * (1 - easeOutCubic(Math.min(1, p / 0.65)));
+        lift = Math.sin(p * Math.PI);
+        spinRadRef.current += (0.7 + (RPM - 0.7) * e) * dt;
+        mask.style.clipPath = "none";
+        // Fades smoothly to 0 right as the disc meets the platter so Scene.tsx's real shadow takes over seamlessly
+        shadowAlpha = 0.46 * lift;
       } else {
-        // Phase 3: seated dead-center at 33.3 RPM while Scene.tsx takes over and fades this overlay out
-        const settleT = Math.min(1, (elapsed - (PULL_MS + ARC_MS)) / 90);
+        // Phase 3: seated dead-center at exact 1.000x targetSize and 33.3 RPM
         cx = tr.targetX;
         cy = tr.targetY;
-        size = tr.targetSize * (1 + 0.02 * (1 - easeOutCubic(settleT)));
+        size = tr.targetSize;
         rotX = 0;
         lift = 0;
-        spinDegRef.current += 200 * dt; // 33.3 RPM
-        mask.style.height = "100%";
-        shadowAlpha = 0.16;
+        spinRadRef.current += RPM * dt;
+        mask.style.clipPath = "none";
+        shadowAlpha = 0;
 
         if (!landedRef.current) {
           landedRef.current = true;
+          spinRefObj.current.current.angle = spinRadRef.current;
+          spinRefObj.current.current.speed = RPM;
           onLandRef.current(tr.id, tr.trackId);
         }
       }
 
-      const drawScale = 1 + 0.08 * lift;
-      const drawnSize = size * drawScale;
-      const r = drawnSize / 2;
+      // GPU-composited transforms only (zero width/height/filter mutations per frame)
+      const drawnSize = size * (1 + 0.06 * lift);
+      const sc = drawnSize / tr.targetSize;
+      const bHalf = tr.targetSize / 2;
+      const sHalf = (tr.targetSize * 1.18) / 2;
 
-      wrap.style.width = `${drawnSize}px`;
-      wrap.style.height = `${drawnSize}px`;
-      wrap.style.transform = `translate3d(${cx - r}px, ${cy - r}px, 0) perspective(900px) rotateX(${rotX}deg)`;
+      wrap.style.transform = `translate3d(${cx - bHalf}px, ${cy - bHalf}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc})`;
+      disc.style.transform = `rotate(${(spinRadRef.current * 180) / Math.PI}deg)`;
 
-      disc.style.transform = `rotate(${spinDegRef.current}deg)`;
-
-      const shOffX = 3 + 26 * lift;
-      const shOffY = 4 + 34 * lift;
-      const shBlur = 6 + 20 * lift;
-      sh.style.width = `${drawnSize}px`;
-      sh.style.height = `${drawnSize}px`;
+      // Matches Scene.tsx top-left light vector (-300, 400, 300) -> (+3, +4) shadow direction
+      const shOffX = 3 + 22 * lift;
+      const shOffY = 4 + 30 * lift;
       sh.style.opacity = String(shadowAlpha);
-      sh.style.filter = `blur(${shBlur}px)`;
-      sh.style.transform = `translate3d(${cx - r + shOffX}px, ${cy - r + shOffY}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${0.99 + 0.04 * lift})`;
+      sh.style.transform = `translate3d(${cx - sHalf + shOffX}px, ${cy - sHalf + shOffY}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc * (0.97 + 0.08 * lift)})`;
 
       raf = requestAnimationFrame(frame);
     };
@@ -290,11 +327,31 @@ function FlyingDisc({
     return () => cancelAnimationFrame(raf);
   }, [transfer.id]);
 
+  const initSc = transfer.origin.size / baseSize;
+  const initClip = `inset(0px 0px ${Math.max(0, window.innerHeight - transfer.origin.slotTopY)}px 0px)`;
+
   return (
     <div className={"fly-layer" + (transfer.phase === "fade" ? " fade" : "")}>
-      <div ref={maskRef} className="fly-mask">
-        <div ref={shadowRef} className="fly-shadow" />
-        <div ref={discWrapRef} className="fly-disc-wrap">
+      <div ref={maskRef} className="fly-mask" style={{ clipPath: initClip }}>
+        <div
+          ref={shadowRef}
+          className="fly-shadow"
+          style={{
+            width: shadowSize,
+            height: shadowSize,
+            opacity: 0,
+            transform: `translate3d(${transfer.origin.x - shHalf}px, ${transfer.origin.y - shHalf}px, 0) scale(${initSc})`,
+          }}
+        />
+        <div
+          ref={discWrapRef}
+          className="fly-disc-wrap"
+          style={{
+            width: baseSize,
+            height: baseSize,
+            transform: `translate3d(${transfer.origin.x - half}px, ${transfer.origin.y - half}px, 0) scale(${initSc})`,
+          }}
+        >
           <canvas ref={spinRef} className="fly-disc" />
           <div className="fly-sheen" />
         </div>
@@ -550,6 +607,8 @@ export default function App() {
   const [edit, setEdit] = useState<{ artist: string; title: string; feat: string } | null>(null);
   const [transfer, setTransfer] = useState<Transfer | null>(null);
   const [sceneHoldNull, setSceneHoldNull] = useState(false);
+  const [pendingTrackId, setPendingTrackId] = useState<string | null>(null);
+  const [instantSeatKey, setInstantSeatKey] = useState<string | null>(null);
 
   const audio = useMemo(() => new Audio(), []);
   const graph = useRef<Graph | null>(null);
@@ -612,6 +671,8 @@ export default function App() {
     clearTimeout(landFallbackTimer.current);
     clearTimeout(fadeRemoveTimer.current);
     setSceneHoldNull(false);
+    setPendingTrackId(null);
+    setInstantSeatKey(null);
     setTransfer(null);
   };
 
@@ -622,6 +683,7 @@ export default function App() {
       clearTimeout(fadeRemoveTimer.current);
       fadeRemoveTimer.current = window.setTimeout(() => {
         setTransfer((t2) => (t2 && t2.id === id ? null : t2));
+        setInstantSeatKey(null);
       }, FADE_MS + 30);
       return { ...curTr, phase: "fade" };
     });
@@ -641,7 +703,9 @@ export default function App() {
     wantPlay.current = true;
     audio.pause();
     setPlaying(true);
-    setSceneHoldNull(true); // clear previous disc off the platter right as the new disc pulls out
+    setInstantSeatKey(null);
+    setPendingTrackId(t.id); // preload incoming art/label into Scene while old disc ejects
+    setSceneHoldNull(true);
     ensureArt(t, true);
   };
 
@@ -649,6 +713,7 @@ export default function App() {
     const t = queueRef.current[i];
     if (!t || t.id !== origin.trackId) {
       setSceneHoldNull(false);
+      setPendingTrackId(null);
       return;
     }
     const ti = info(t);
@@ -672,11 +737,15 @@ export default function App() {
   const handleDiscLand = (id: number, trackId: string) => {
     if (transferRef.current?.id !== id) return;
     const nextIdx = queueRef.current.findIndex((t) => t.id === trackId);
-    setSceneHoldNull(false);
     if (nextIdx >= 0) {
+      setInstantSeatKey(trackId + ":" + nonce);
+      setPendingTrackId(null);
+      setSceneHoldNull(false);
       setIdx(nextIdx);
       setPlaying(true);
     } else {
+      setPendingTrackId(null);
+      setSceneHoldNull(false);
       triggerFadeOut(id);
       return;
     }
@@ -922,7 +991,7 @@ export default function App() {
     setIdx(Math.max(0, a.findIndex((t) => t.id === id)));
   };
   const removeAt = (i: number) => {
-    if (transferRef.current?.trackId === queue[i]?.id) cancelTransfer();
+    if (transferRef.current?.trackId === queue[i]?.id || pendingTrackId === queue[i]?.id) cancelTransfer();
     setQueue(queue.filter((_, k) => k !== i));
     if (i < idx) setIdx(idx - 1);
   };
@@ -1041,7 +1110,12 @@ export default function App() {
   }, [lib, q]);
 
   const shownTitle = ci?.title ?? "";
+  const pendingTrack = pendingTrackId ? queue.find((t) => t.id === pendingTrackId) ?? null : null;
+  const pi = pendingTrack ? info(pendingTrack) : null;
   const sceneTrackKey = sceneHoldNull || !cur ? null : cur.id + ":" + nonce;
+  const sceneArt = pendingTrack ? arts[pendingTrack.key] ?? null : cur ? arts[cur.key] ?? null : null;
+  const sceneArtist = pi ? pi.artist : ci?.artist ?? "";
+  const sceneTitle = pi ? pi.title : shownTitle;
 
   return (
     <div className="app" style={{ ["--R" as string]: R + "px", ["--s" as string]: scale }}>
@@ -1053,9 +1127,10 @@ export default function App() {
           spin={spin}
           playing={playing}
           trackKey={sceneTrackKey}
-          art={cur && !sceneHoldNull ? arts[cur.key] ?? null : null}
-          artist={ci?.artist ?? ""}
-          title={shownTitle}
+          instantSeatKey={instantSeatKey}
+          art={sceneArt}
+          artist={sceneArtist}
+          title={sceneTitle}
           onSeated={() => seated.current()}
         />
         <div className="lines" />
@@ -1143,6 +1218,7 @@ export default function App() {
           key={transfer.id}
           transfer={transfer}
           artUrl={arts[transfer.trackKey] ?? null}
+          spin={spin}
           onLand={handleDiscLand}
         />
       )}
