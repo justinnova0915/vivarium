@@ -33,18 +33,76 @@ button, input { font: inherit; color: inherit; }
 .ring .seek { pointer-events: stroke; cursor: pointer; }
 .scrub { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 50%; touch-action: none; }
 
-/* buttons */
+/* buttons: grounded matte caps matching the Scene.tsx top-left light source */
 .btn {
-  height: 40px; padding: 0 18px; background: transparent; border: 1px solid var(--ink);
-  border-radius: 0; cursor: pointer; transition: background 0.12s, color 0.12s;
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  height: 44px;
+  min-width: 76px;
+  padding: 0 12px 8px 12px;
+  background: var(--well);
+  color: var(--ink);
+  border: 0;
+  border-radius: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow:
+    1px 1px 0 #b5b4ae,
+    2px 2px 0 #b5b4ae;
+  transition: background 0.1s, transform 0.06s, box-shadow 0.06s;
 }
-.btn:hover { background: var(--ink); color: var(--plate); }
-.btn:active { transform: translateY(1px); }
+.btn::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 4px;
+  height: 4px;
+  background: rgba(23, 23, 22, 0.24);
+  transition: background 0.1s;
+}
+.btn:hover {
+  background: #e2e1dc;
+}
+.btn:hover::before {
+  background: var(--accent);
+}
+.btn:active {
+  transform: translate(2px, 2px);
+  background: #d5d4cf;
+  box-shadow: none;
+}
 .btn:focus-visible, .link:focus-visible, .row:focus-visible, .cover:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.btn.go { background: var(--accent); border-color: var(--accent); color: var(--ink); min-width: 96px; }
-.btn.go:hover { background: var(--ink); border-color: var(--ink); color: var(--plate); }
+.btn.go {
+  background: var(--accent);
+  color: var(--ink);
+  min-width: 104px;
+  box-shadow:
+    1px 1px 0 #b83714,
+    2px 2px 0 #b83714;
+}
+.btn.go::before {
+  background: rgba(23, 23, 22, 0.5);
+}
+.btn.go:hover {
+  background: #ff5b2e;
+}
+.btn.go:hover::before {
+  background: var(--ink);
+}
+.btn.go:active {
+  transform: translate(2px, 2px);
+  background: #e8461a;
+  box-shadow: none;
+}
+
 .load { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2; }
-.load:active { transform: translate(-50%, calc(-50% + 1px)); }
+.load:active { transform: translate(calc(-50% + 2px), calc(-50% + 2px)); }
 
 /* corners: scale with the window so fullscreen doesn't leave gaps */
 .title, .nav, .read, .meters, .scope, .transport { zoom: var(--s, 1); }
