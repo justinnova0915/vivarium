@@ -303,7 +303,7 @@ function FlyingDisc({
   );
 }
 
-/* ---------- split-flap ---------- */
+
 function Cell({ ch, delay }: { ch: string; delay: number }) {
   const [shown, setShown] = useState(ch);
   const [k, setK] = useState(0);
@@ -338,7 +338,7 @@ function Flap({ text, base = 0, min = 5 }: { text: string; base?: number; min?: 
   );
 }
 
-/* ---------- silkscreened instruments with subtle segmented release ring ---------- */
+
 function Instruments(p: {
   audio: HTMLAudioElement;
   graph: React.MutableRefObject<Graph | null>;
@@ -540,7 +540,7 @@ function Instruments(p: {
   );
 }
 
-/* ---------- app ---------- */
+
 export default function App() {
   const [lib, setLib] = useState<Track[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -633,7 +633,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     metaRef.current = meta;
-    try { localStorage.setItem("vivarium.meta", JSON.stringify(meta)); } catch { /* ignore */ }
+    try { localStorage.setItem("vivarium.meta", JSON.stringify(meta)); } catch {  }
   }, [meta]);
   useEffect(() => {
     if (!note) return;
@@ -904,7 +904,7 @@ export default function App() {
         p = f?.path ?? null;
       }
       if (p) setArt(t.key, await fileUrl(p, imageMime(p)));
-    } catch { /* no art is fine */ } finally {
+    } catch {  } finally {
       busy.current.delete(t.key);
     }
   };

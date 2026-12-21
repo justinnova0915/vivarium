@@ -1,4 +1,4 @@
-/* library shelf + embedded horizontal 3D QueueBin (matches DD-01 faceplate) */
+
 .lib-frame {
   position: absolute;
   inset: 16px;
@@ -6,7 +6,7 @@
   pointer-events: none;
 }
 
-/* header */
+
 .libhead {
   position: absolute;
   left: 40px;
@@ -74,7 +74,7 @@
   opacity: 0.38;
 }
 
-/* upper album rack */
+
 .lib-rack-area {
   --cover: clamp(200px, 29vh, 290px);
   position: absolute;
@@ -320,7 +320,7 @@
   gap: 14px;
 }
 
-/* machined shelf ledge separating Library rack from horizontal 3D QueueBin */
+
 .ledge {
   position: absolute;
   left: 40px;
@@ -360,7 +360,7 @@
   will-change: transform;
 }
 
-/* container for the embedded horizontal Three.js QueueBin */
+
 .lib-queue {
   position: absolute;
   left: 40px;
@@ -369,7 +369,7 @@
   height: 296px;
 }
 
-/* flying sleeve portal overlay (GPU transform/opacity only) */
+
 .lib-fly-layer {
   position: fixed;
   inset: 0;

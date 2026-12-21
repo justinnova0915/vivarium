@@ -154,7 +154,7 @@ const prefersReducedMotion = () =>
   typeof window !== "undefined" &&
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-/* ---------- shared procedural textures ---------- */
+
 function makeGrooveTex() {
   const c = document.createElement("canvas");
   c.width = c.height = 512;
@@ -277,7 +277,7 @@ function drawCroppedArt(g: CanvasRenderingContext2D, img: HTMLImageElement | nul
   }
 }
 
-/* ---------- vertical mode: top-edge spine texture (+Y face) ---------- */
+
 function drawTopEdge(
   c: HTMLCanvasElement,
   p: { i: number; item: QueueSleeve; durText: string; isNow: boolean; isHovered: boolean }
@@ -327,7 +327,7 @@ function drawTopEdge(
   g.fillText(trimText(g, p.item.title, rightEdge - 78), 24, ty);
 }
 
-/* ---------- front cover face texture ---------- */
+
 function drawCoverFace(
   c: HTMLCanvasElement,
   p: {
@@ -436,7 +436,7 @@ function drawCoverFace(
   g.strokeRect(inset, inset, W - g.lineWidth, H - g.lineWidth);
 }
 
-/* ---------- procedural back-cover liner card tracklist (material-5) ---------- */
+
 function drawBackFace(
   c: HTMLCanvasElement,
   p: {
@@ -540,7 +540,7 @@ function drawBackFace(
   g.strokeRect(inset, inset, W - g.lineWidth, H - g.lineWidth);
 }
 
-/* ---------- camera rig + unclipped shadow light tracking ---------- */
+
 function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<number>; isH: boolean }) {
   const { camera, size, scene } = useThree();
   const lightRef = useRef<THREE.DirectionalLight | null>(null);
@@ -641,7 +641,7 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
   );
 }
 
-/* ---------- machined physical record bin & sliding follower clamp ---------- */
+
 function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; bookendRef: React.MutableRefObject<THREE.Group | null> }) {
   const { size } = useThree();
   const baseFloorTex = useMemo(() => makeFloorTex(isH), [isH]);
@@ -914,7 +914,7 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
   );
 }
 
-/* ---------- collapses hover when pointer leaves the stack/cover bounds ---------- */
+
 function HoverCatch(p: {
   count: number;
   isH: boolean;
@@ -950,7 +950,7 @@ function HoverCatch(p: {
   );
 }
 
-/* ---------- single 3D vinyl sleeve with procedural back-cover liner card ---------- */
+
 function Sleeve3D(p: {
   i: number;
   item: QueueSleeve;
@@ -1280,7 +1280,7 @@ function Sleeve3D(p: {
   );
 }
 
-/* ---------- synchronized animation controller ---------- */
+
 function CrateScene(p: {
   items: QueueSleeve[];
   idx: number;
@@ -1599,7 +1599,7 @@ function CrateScene(p: {
   );
 }
 
-/* ---------- main queue staging bay ---------- */
+
 export default function QueueBin(p: Props) {
   const {
     open,

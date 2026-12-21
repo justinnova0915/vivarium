@@ -1,4 +1,4 @@
-/* queue staging bay: aligned to the faceplate grid, replacing the right instrument bay when open */
+
 .tray {
   position: absolute;
   right: calc(40px * var(--s, 1));
@@ -16,7 +16,7 @@
 }
 .tray.open { transform: none; }
 
-/* embedded horizontal queue rail variant mounted below the Library shelf */
+
 .hq-bin-host {
   position: relative;
   width: 100%;
@@ -63,7 +63,7 @@
 .qbtn.on { background: var(--ink); border-color: var(--ink); color: var(--plate); opacity: 1; }
 .qbtn.on-accent { background: var(--accent); border-color: var(--accent); color: var(--ink); opacity: 1; }
 
-/* recessed matte crate well (Three.js canvas draws the 3D bin) */
+
 .bin-well {
   position: relative;
   flex: 1;

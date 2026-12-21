@@ -19,7 +19,7 @@ button, input { font: inherit; color: inherit; }
 .library { transform: translateY(100%); }
 .library.in { transform: none; }
 
-/* silkscreen: centre lines stop at the platter, plus an inset frame */
+
 .lines {
   position: absolute; inset: 0; pointer-events: none;
   background:
@@ -40,7 +40,7 @@ button, input { font: inherit; color: inherit; }
 }
 .scrub { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 50%; touch-action: none; }
 
-/* silkscreened model stamp */
+
 .stamp {
   position: absolute;
   left: 50%;
@@ -55,7 +55,7 @@ button, input { font: inherit; color: inherit; }
   white-space: nowrap;
 }
 
-/* buttons: grounded matte caps matching the Scene.tsx top-left light source */
+
 .btn {
   position: relative;
   display: inline-flex;
@@ -129,7 +129,7 @@ button, input { font: inherit; color: inherit; }
 .load { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2; }
 .load:active { transform: translate(calc(-50% + 2px), calc(-50% + 2px)); }
 
-/* corners: scale with the window so fullscreen doesn't leave gaps */
+
 .title, .nav, .read, .meters, .phase, .scope, .transport { zoom: var(--s, 1); }
 .title { position: absolute; left: 40px; top: 40px; width: 340px; }
 .album { margin: 10px 0 0; opacity: 0.7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -156,7 +156,7 @@ button, input { font: inherit; color: inherit; }
   pointer-events: none;
 }
 
-/* split-flap */
+
 .flap { display: flex; gap: 2px; margin-bottom: 4px; }
 .cell { position: relative; width: 16px; height: 26px; background: var(--ink); color: var(--plate); display: grid; place-items: center; overflow: hidden; }
 .cell.blank { opacity: 0.12; }
@@ -169,7 +169,6 @@ button, input { font: inherit; color: inherit; }
 .empty { opacity: 0.6; }
 .empty.mid { position: absolute; left: 0; right: 0; top: 50%; text-align: center; }
 
-/* queue -> turntable flying vinyl disc overlay (GPU transform/opacity/clip-path only) */
 .fly-layer {
   position: fixed;
   inset: 0;
@@ -242,7 +241,7 @@ button, input { font: inherit; color: inherit; }
   .cell b { animation: none; }
 }
 
-/* title block extras */
+
 .album.sub { margin-top: 2px; font-size: 11px; opacity: 0.5; }
 .full { margin: 6px 0 0; font-size: 12px; opacity: 0.8; }
 .tools { display: flex; gap: 8px; margin-top: 8px; }

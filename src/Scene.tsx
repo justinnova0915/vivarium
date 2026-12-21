@@ -13,7 +13,7 @@ const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 
 const easeIn = (t: number) => t * t * t;
 const out = (t: number) => 1 - Math.pow(1 - t, 3);
 
-/* ---------- textures ---------- */
+
 function grooveTex(bandFracs: number[]) {
   const c = document.createElement("canvas");
   c.width = c.height = 1024;
@@ -170,7 +170,7 @@ type WorldProps = {
   onSeated: () => void;
 };
 
-/* ---------- faceplate with a stepped, machined well ---------- */
+
 function Faceplate({ R }: { R: number }) {
   const { size } = useThree();
   const geo = useMemo(() => {
