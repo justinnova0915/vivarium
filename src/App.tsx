@@ -1,25 +1,29 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Scene, { platterRadius } from "./Scene";
 import type { Spin } from "./Scene";
+import { parseName } from "./parse";
+import { AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, pickFolder, scan } from "./tauri";
+import type { RawTrack } from "./tauri";
 import "./App.css";
 
-type Track = { id: string; name: string; album: string; url: string };
+type Track = {
+  id: string; key: string; path: string; mime: string; folder: string;
+  title: string; artist: string; feat: string; album: string; art: string | null;
+};
+type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
 type Graph = { ctx: AudioContext; an: AnalyserNode };
 
 const AUDIO = /\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i;
 const SECS_PER_REV = 6; // dragging the record one full turn moves 6 seconds
 const SET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-/";
-const hueOf = (s: string) => {
-  let h = 0;
-  for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360;
-  return h;
-};
+const FLAP_MAX = 20;
 const fmt = (s: number) => {
   if (!isFinite(s)) s = 0;
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 };
 
-/* ---------- split-flap (used only for index + title) ---------- */
+/* ---------- split-flap (track index + short title only) ---------- */
 function Cell({ ch, delay }: { ch: string; delay: number }) {
   const [shown, setShown] = useState(ch);
   const [k, setK] = useState(0);
@@ -43,45 +47,47 @@ function Cell({ ch, delay }: { ch: string; delay: number }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ch]);
   return (
-    <span className="cell">
+    <span className={"cell" + (shown === " " ? " blank" : "")}>
       <b key={k}>{shown}</b>
     </span>
   );
 }
-function Flap({ text, len, base = 0 }: { text: string; len: number; base?: number }) {
-  const t = text.toUpperCase();
+function Flap({ text, base = 0, min = 5 }: { text: string; base?: number; min?: number }) {
+  const t = (text.length > FLAP_MAX ? text.slice(0, FLAP_MAX - 1) + "…" : text).toUpperCase();
+  const len = Math.max(min, [...t].length);
+  const cs = [...t];
   return (
     <div className="flap">
       {Array.from({ length: len }, (_, i) => (
-        <Cell key={i} ch={t[i] ?? " "} delay={base + i * 35} />
+        <Cell key={i} ch={cs[i] ?? " "} delay={base + i * 35} />
       ))}
     </div>
   );
 }
 
-/* ---------- silkscreened instruments: ring, meters, scope, readouts ---------- */
+/* ---------- silkscreened instruments ---------- */
 function Instruments(p: {
   audio: HTMLAudioElement;
   graph: React.MutableRefObject<Graph | null>;
   spin: React.MutableRefObject<Spin>;
-  R: number;
-  w: number;
-  h: number;
+  R: number; w: number; h: number; s: number;
 }) {
-  const { audio, graph, spin, R, w, h } = p;
+  const { audio, graph, spin, R, w, h, s } = p;
   const [, tick] = useReducer((x: number) => x + 1, 0);
   const meter = useRef<HTMLCanvasElement>(null);
   const scope = useRef<HTMLCanvasElement>(null);
   const lv = useRef<number[]>(Array(16).fill(0));
   const peak = useRef(-90);
+  const sRef = useRef(s);
+  sRef.current = s;
 
   useEffect(() => {
     let raf = 0;
     const fit = (c: HTMLCanvasElement, cw: number, ch: number) => {
-      const d = devicePixelRatio || 1;
-      if (c.width !== cw * d) {
-        c.width = cw * d;
-        c.height = ch * d;
+      const d = (devicePixelRatio || 1) * sRef.current; // css zoom scales the box, so scale the backing store too
+      if (c.width !== Math.round(cw * d)) {
+        c.width = Math.round(cw * d);
+        c.height = Math.round(ch * d);
       }
       const g = c.getContext("2d")!;
       g.setTransform(d, 0, 0, d, 0, 0);
@@ -103,15 +109,15 @@ function Instruments(p: {
         if (an) {
           const lo = Math.floor(2 * Math.pow(350, b / 16));
           const hi = Math.max(lo + 1, Math.floor(2 * Math.pow(350, (b + 1) / 16)));
-          let s = 0;
-          for (let i = lo; i < hi; i++) s += f[i];
-          v = s / (hi - lo) / 255;
+          let sum = 0;
+          for (let i = lo; i < hi; i++) sum += f[i];
+          v = sum / (hi - lo) / 255;
         }
         lv.current[b] = Math.max(v, lv.current[b] - 0.025);
         const lit = Math.round(Math.pow(lv.current[b], 1.4) * 24);
-        for (let s = 0; s < 24; s++) {
-          mg.fillStyle = s < lit ? (s >= 21 ? "#ff4f1f" : "#171716") : "rgba(23,23,22,.12)";
-          mg.fillRect(b * 7, 168 - (s + 1) * 7 + 1, 5, 5);
+        for (let k = 0; k < 24; k++) {
+          mg.fillStyle = k < lit ? (k >= 21 ? "#ff4f1f" : "#171716") : "rgba(23,23,22,.12)";
+          mg.fillRect(b * 7, 168 - (k + 1) * 7 + 1, 5, 5);
         }
       }
       sg.strokeStyle = "rgba(23,23,22,.25)";
@@ -146,6 +152,12 @@ function Instruments(p: {
     audio.currentTime = ((((a / (2 * Math.PI)) % 1) + 1) % 1) * dur;
   };
   const sr = graph.current?.ctx.sampleRate;
+  const row = (k: string, v: string, u?: string) => (
+    <div key={k}>
+      <dt>{k}</dt>
+      <dd>{v}{u && <small>{u}</small>}</dd>
+    </div>
+  );
 
   return (
     <>
@@ -174,13 +186,13 @@ function Instruments(p: {
         />
       </svg>
       <dl className="read">
-        <dt>Speed</dt><dd>{((spin.current.speed * 30) / Math.PI).toFixed(1)} rpm</dd>
-        <dt>Rate</dt><dd>{sr ? (sr / 1000).toFixed(1) + " kHz" : "-"}</dd>
-        <dt>Elapsed</dt><dd>{fmt(el)}</dd>
-        <dt>Remaining</dt><dd>{fmt(Math.max(0, dur - el))}</dd>
-        <dt>Peak</dt><dd>{peak.current > -89 ? peak.current.toFixed(1) : "-inf"} dB</dd>
+        {row("Speed", ((spin.current.speed * 30) / Math.PI).toFixed(1), "rpm")}
+        {row("Rate", sr ? (sr / 1000).toFixed(1) : "-", sr ? "kHz" : "")}
+        {row("Elapsed", fmt(el))}
+        {row("Remaining", fmt(Math.max(0, dur - el)))}
+        {row("Peak", peak.current > -89 ? peak.current.toFixed(1) : "-inf", "dB")}
       </dl>
-      <div className="meters"><canvas ref={meter} style={{ width: 112, height: 168 }} /><span>Spectrum, 16 bands</span></div>
+      <div className="meters"><canvas ref={meter} style={{ width: 112, height: 168 }} /><span>Spectrum</span></div>
       <div className="scope"><canvas ref={scope} style={{ width: 240, height: 64 }} /><span>Waveform</span></div>
     </>
   );
@@ -197,6 +209,12 @@ export default function App() {
   const [tray, setTray] = useState(false);
   const [q, setQ] = useState("");
   const [win, setWin] = useState({ w: innerWidth, h: innerHeight });
+  const [meta, setMeta] = useState<Record<string, Meta>>(() => {
+    try { return JSON.parse(localStorage.getItem("vivarium.meta") || "{}"); } catch { return {}; }
+  });
+  const [arts, setArts] = useState<Record<string, string>>({});
+  const [note, setNote] = useState("");
+  const [edit, setEdit] = useState<{ artist: string; title: string; feat: string } | null>(null);
 
   const audio = useMemo(() => new Audio(), []);
   const graph = useRef<Graph | null>(null);
@@ -204,19 +222,43 @@ export default function App() {
   const wantPlay = useRef(false);
   const seated = useRef(() => {});
   const fileIn = useRef<HTMLInputElement>(null);
-  const dragFrom = useRef<number | null>(null);
   const rec = useRef<{ a: number; moved: number; was: boolean } | null>(null);
   const keys = useRef((_: KeyboardEvent) => {});
+  const metaRef = useRef(meta);
+  const artsRef = useRef<Record<string, string>>({});
+  const triedOnline = useRef(new Set<string>());
+  const busy = useRef(new Set<string>());
+  const curUrl = useRef<string | null>(null);
+  const seatToken = useRef(0);
+  const curRef = useRef<Track | undefined>(undefined);
 
   const cur = queue[idx];
+  curRef.current = cur;
   const R = platterRadius(win.w, win.h);
+  const scale = Math.max(0.9, Math.min(1.7, Math.min(win.w, win.h) / 820));
+
+  const info = (t: Track) => {
+    const m = metaRef.current[t.key] || {};
+    return { title: m.title ?? t.title, artist: m.artist ?? t.artist, feat: m.feat ?? t.feat };
+  };
+  const ci = cur ? info(cur) : null;
 
   useEffect(() => {
     const f = () => setWin({ w: innerWidth, h: innerHeight });
     addEventListener("resize", f);
     return () => removeEventListener("resize", f);
   }, []);
+  useEffect(() => {
+    metaRef.current = meta;
+    try { localStorage.setItem("vivarium.meta", JSON.stringify(meta)); } catch { /* ignore */ }
+  }, [meta]);
+  useEffect(() => {
+    if (!note) return;
+    const t = setTimeout(() => setNote(""), 4000);
+    return () => clearTimeout(t);
+  }, [note]);
 
+  /* ----- audio graph ----- */
   const ensureGraph = () => {
     if (graph.current) {
       if (graph.current.ctx.state === "suspended") graph.current.ctx.resume();
@@ -252,10 +294,21 @@ export default function App() {
   };
   const prev = () => (audio.currentTime > 3 || idx === 0 ? (audio.currentTime = 0) : setIdx(idx - 1));
 
-  seated.current = () => {
-    if (!cur) return;
-    audio.src = cur.url;
-    if (wantPlay.current) audio.play().catch(() => {});
+  // called when the new disc has landed on the platter
+  seated.current = async () => {
+    const t = cur;
+    if (!t) return;
+    const token = ++seatToken.current;
+    try {
+      const url = await fileUrl(t.path, t.mime);
+      if (token !== seatToken.current) return URL.revokeObjectURL(url);
+      if (curUrl.current) URL.revokeObjectURL(curUrl.current);
+      curUrl.current = url;
+      audio.src = url;
+      if (wantPlay.current) audio.play().catch(() => {});
+    } catch {
+      setNote("Couldn't read that file.");
+    }
   };
   useEffect(() => {
     audio.pause(); // old disc comes off silent
@@ -264,6 +317,95 @@ export default function App() {
     audio.onended = () => next();
   });
 
+  /* ----- art: embedded -> online -> (you drop one) ----- */
+  const setArt = (key: string, url: string) => {
+    artsRef.current = { ...artsRef.current, [key]: url };
+    setArts(artsRef.current);
+  };
+  const saveMeta = (key: string, patch: Meta) => {
+    metaRef.current = { ...metaRef.current, [key]: { ...metaRef.current[key], ...patch } };
+    setMeta(metaRef.current);
+  };
+  const ensureArt = async (t: Track, online: boolean) => {
+    if (artsRef.current[t.key] || busy.current.has(t.key)) return;
+    busy.current.add(t.key);
+    try {
+      let p = metaRef.current[t.key]?.art ?? t.art ?? null;
+      if (!p && online && !triedOnline.current.has(t.key)) {
+        triedOnline.current.add(t.key);
+        const i = info(t);
+        const f = await fetchArt(i.artist, i.title, t.album, 0);
+        p = f?.path ?? null;
+      }
+      if (p) setArt(t.key, await fileUrl(p, imageMime(p)));
+    } catch { /* no art is fine */ } finally {
+      busy.current.delete(t.key);
+    }
+  };
+  const forget = (key: string) => {
+    const { [key]: _gone, ...rest } = artsRef.current;
+    artsRef.current = rest;
+    setArts(rest);
+  };
+  const retryArt = async () => {
+    const t = cur;
+    if (!t) return;
+    const i = info(t);
+    const start = (metaRef.current[t.key]?.artIndex ?? -1) + 1;
+    try {
+      const f = await fetchArt(i.artist, i.title, t.album, start);
+      if (!f) return setNote("No other art found.");
+      saveMeta(t.key, { art: f.path, artIndex: f.index });
+      forget(t.key);
+      await ensureArt(t, false);
+    } catch { setNote("Art lookup failed. Check your connection."); }
+  };
+  useEffect(() => {
+    if (cur) ensureArt(cur, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cur?.key]);
+
+  // drop an image on the window to set the current track's art
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent(async (e) => {
+        if (e.payload.type !== "drop") return;
+        const p = e.payload.paths.find((x) => /\.(jpe?g|png|webp)$/i.test(x));
+        const c = curRef.current;
+        if (!p || !c) return;
+        try {
+          saveMeta(c.key, { art: await importArt(p) });
+          forget(c.key);
+          await ensureArt(c, false);
+          setNote("Art set.");
+        } catch { setNote("Couldn't use that image."); }
+      })
+      .then((u) => (un = u))
+      .catch(() => {});
+    return () => un?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // library view: quietly look up art for each album, one at a time
+  useEffect(() => {
+    if (view !== "library") return;
+    let dead = false;
+    (async () => {
+      for (const a of albums) {
+        if (dead) return;
+        const t = a.tracks[0];
+        if (!artsRef.current[t.key]) {
+          await ensureArt(t, true);
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+    })();
+    return () => { dead = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, lib]);
+
+  /* ----- loading ----- */
   const startAlbum = (tracks: Track[]) => {
     ensureGraph();
     wantPlay.current = true;
@@ -274,31 +416,55 @@ export default function App() {
     setPlaying(true);
     setView("listen");
   };
-  const load = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const rel = (f: File) => (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-    const files = Array.from(e.target.files ?? []).filter((f) => AUDIO.test(f.name));
-    files.sort((a, b) => rel(a).localeCompare(rel(b), undefined, { numeric: true }));
-    const tracks: Track[] = files.map((f, i) => {
-      const parts = rel(f).split("/");
+  const ingest = (raws: RawTrack[]) => {
+    const rs = [...raws].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+    const tracks: Track[] = rs.map((r, i) => {
+      const p = parseName(r.title || r.file_name);
+      const ext = (r.path.split(".").pop() || "").toLowerCase();
       return {
-        id: `${i}-${f.name}-${f.size}`,
-        name: f.name.replace(AUDIO, ""),
-        album: parts.length > 1 ? parts[parts.length - 2] : "Loose tracks",
-        url: URL.createObjectURL(f),
+        id: `${i}:${r.path}`, key: r.path, path: r.path, mime: AUDIO_MIME[ext] ?? "audio/mpeg", folder: r.folder,
+        title: p.title, artist: r.artist || p.artist, feat: p.feat, album: r.album || "", art: r.art,
       };
     });
-    e.target.value = "";
-    if (!tracks.length) return;
+    if (!tracks.length) return setNote("No audio files found in that folder.");
+    triedOnline.current.clear();
+    artsRef.current = {};
+    setArts({});
     setLib(tracks);
     startAlbum(tracks);
   };
+  const loadFolder = async () => {
+    try {
+      const dir = await pickFolder();
+      if (!dir) return;
+      ingest(await scan(dir));
+    } catch {
+      setNote("Native loader failed, using the browser picker.");
+      fileIn.current?.click();
+    }
+  };
+  const loadViaInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const rel = (f: File) => (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+    const files = Array.from(e.target.files ?? []).filter((f) => AUDIO.test(f.name));
+    const raws: RawTrack[] = files.map((f) => {
+      const parts = rel(f).split("/");
+      browserFiles.set(rel(f), f);
+      return {
+        path: rel(f), file_name: f.name.replace(AUDIO, ""), folder: parts[parts.length - 2] ?? "",
+        title: null, artist: null, album: null, art: null, bad_art: false, duration: 0,
+      };
+    });
+    e.target.value = "";
+    ingest(raws);
+  };
 
-  const reorder = (from: number, to: number) => {
-    if (from === to) return;
+  /* ----- queue ----- */
+  const move = (i: number, d: number) => {
+    const j = i + d;
+    if (j < 0 || j >= queue.length) return;
     const id = cur?.id;
     const a = [...queue];
-    const [m] = a.splice(from, 1);
-    a.splice(to, 0, m);
+    [a[i], a[j]] = [a[j], a[i]];
     setQueue(a);
     setIdx(Math.max(0, a.findIndex((t) => t.id === id)));
   };
@@ -330,7 +496,7 @@ export default function App() {
     return () => removeEventListener("keydown", f);
   }, []);
 
-  /* drag the record to scrub; click it to play/pause */
+  /* ----- drag the record to scrub; click it to play/pause ----- */
   const ang = (e: React.PointerEvent) => {
     const r = e.currentTarget.getBoundingClientRect();
     return Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2));
@@ -372,54 +538,83 @@ export default function App() {
   const albums = useMemo(() => {
     const m = new Map<string, Track[]>();
     lib.forEach((t) => {
-      const a = m.get(t.album) || [];
+      const k = t.album || t.folder || "Loose tracks";
+      const a = m.get(k) || [];
       a.push(t);
-      m.set(t.album, a);
+      m.set(k, a);
     });
     const s = q.trim().toLowerCase();
     return [...m]
       .map(([name, tracks]) => ({ name, tracks }))
-      .filter((a) => !s || a.name.toLowerCase().includes(s) || a.tracks.some((t) => t.name.toLowerCase().includes(s)));
+      .filter((a) => !s || a.name.toLowerCase().includes(s) || a.tracks.some((t) => `${t.title} ${t.artist}`.toLowerCase().includes(s)));
   }, [lib, q]);
 
+  const shownTitle = ci?.title ?? "";
   return (
-    <div className="app" style={{ ["--R" as string]: R + "px" }}>
-      <input ref={fileIn} type="file" multiple hidden onChange={load} {...({ webkitdirectory: "" } as object)} />
+    <div className="app" style={{ ["--R" as string]: R + "px", ["--s" as string]: scale }}>
+      <input ref={fileIn} type="file" multiple hidden onChange={loadViaInput} {...({ webkitdirectory: "" } as object)} />
 
       <div className={"pane listen" + (view === "library" ? " away" : "")}>
         <Scene
           active={view === "listen"}
           spin={spin}
           playing={playing}
-          hue={cur ? hueOf(cur.album) : null}
           trackKey={cur ? cur.id + ":" + nonce : null}
+          art={cur ? arts[cur.key] ?? null : null}
+          artist={ci?.artist ?? ""}
+          title={shownTitle}
           onSeated={() => seated.current()}
         />
         <div className="lines" />
         <div className="frame" />
 
         <div className="title">
-          <Flap text={cur ? `${String(idx + 1).padStart(2, "0")}/${String(queue.length).padStart(2, "0")}` : "--/--"} len={5} />
-          <Flap text={cur ? cur.name : "no disc"} len={20} base={120} />
-          <p className="album">{cur ? cur.album : "Load a folder to begin"}</p>
+          <Flap text={cur ? `${String(idx + 1).padStart(2, "0")}/${String(queue.length).padStart(2, "0")}` : "--/--"} />
+          <Flap text={cur ? shownTitle : "no disc"} base={120} min={6} />
+          {cur && shownTitle.length > FLAP_MAX && <p className="full">{shownTitle}</p>}
+          <p className="album">
+            {cur ? [ci!.artist, ci!.feat && `feat. ${ci!.feat}`].filter(Boolean).join("  ") || "Unknown artist" : "Load a folder to begin"}
+          </p>
+          {cur?.album && <p className="album sub">{cur.album}</p>}
+          {cur && (
+            <div className="tools">
+              <button className="link" onClick={() => setEdit({ artist: ci!.artist, title: ci!.title, feat: ci!.feat })}>Edit info</button>
+              <button className="link" onClick={retryArt}>Wrong art</button>
+            </div>
+          )}
+          {edit && cur && (
+            <div className="edit">
+              {(["artist", "title", "feat"] as const).map((k) => (
+                <label key={k}>
+                  <span>{k === "feat" ? "Featuring" : k[0].toUpperCase() + k.slice(1)}</span>
+                  <input value={edit[k]} onChange={(e) => setEdit({ ...edit, [k]: e.target.value })} />
+                </label>
+              ))}
+              <div className="tools">
+                <button className="btn" onClick={() => { saveMeta(cur.key, edit); setEdit(null); }}>Save</button>
+                <button className="btn" onClick={() => setEdit(null)}>Cancel</button>
+              </div>
+            </div>
+          )}
         </div>
 
         <nav className="nav">
-          <button className="btn" onClick={() => fileIn.current?.click()}>Load folder</button>
+          <button className="btn" onClick={loadFolder}>Load folder</button>
           <button className="btn" onClick={() => setTray((t) => !t)}>Queue</button>
           <button className="btn" onClick={() => setView("library")}>Library</button>
         </nav>
 
-        <Instruments audio={audio} graph={graph} spin={spin} R={R} w={win.w} h={win.h} />
+        <Instruments audio={audio} graph={graph} spin={spin} R={R} w={win.w} h={win.h} s={scale} />
 
         <div
           className="scrub"
-          style={{ width: R * 1.88, height: R * 1.88, cursor: cur ? "grab" : "default" }}
+          style={{ width: R * 1.8, height: R * 1.8, cursor: cur ? "grab" : "default" }}
           onPointerDown={recDown}
           onPointerMove={recMove}
           onPointerUp={recUp}
         />
-        {!cur && <button className="btn go load" onClick={() => fileIn.current?.click()}>Load folder</button>}
+        {!cur && <button className="btn go load" onClick={loadFolder}>Load folder</button>}
+        {note && <div className="note">{note}</div>}
 
         <div className="transport">
           <button className="btn" onClick={prev}>Prev</button>
@@ -431,18 +626,13 @@ export default function App() {
           <h2>Queue</h2>
           <ol>
             {queue.map((t, i) => (
-              <li
-                key={t.id}
-                className={i === idx ? "on" : ""}
-                draggable
-                onDragStart={() => (dragFrom.current = i)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={() => dragFrom.current !== null && reorder(dragFrom.current, i)}
-              >
+              <li key={t.id} className={i === idx ? "on" : ""}>
                 <button className="row" onClick={() => jump(i)}>
                   <span className="n">{String(i + 1).padStart(2, "0")}</span>
-                  <span className="t">{t.name}</span>
+                  <span className="t">{info(t).title}</span>
                 </button>
+                <button className="x" aria-label="Move up" onClick={() => move(i, -1)}>↑</button>
+                <button className="x" aria-label="Move down" onClick={() => move(i, 1)}>↓</button>
                 {i !== idx && <button className="x" onClick={() => removeAt(i)}>Remove</button>}
               </li>
             ))}
@@ -454,22 +644,25 @@ export default function App() {
       <div className={"pane library" + (view === "library" ? " in" : "")}>
         <header className="libhead">
           <button className="btn" onClick={() => setView("listen")}>Back to deck</button>
-          <input className="search" placeholder="Search albums and tracks" value={q} onChange={(e) => setQ(e.target.value)} />
+          <input className="search" placeholder="Search albums, artists and tracks" value={q} onChange={(e) => setQ(e.target.value)} />
           <span>{albums.length} albums</span>
         </header>
         <div className="rack" onWheel={(e) => (e.currentTarget.scrollLeft += e.deltaY + e.deltaX)}>
-          {albums.map((a) => (
-            <div className="sleeve" key={a.name}>
-              <button className="cover" style={{ background: `hsl(${hueOf(a.name)} 22% 66%)` }} onClick={() => startAlbum(a.tracks)}>
-                <span>{a.name.slice(0, 1)}</span>
-              </button>
-              <div className="cap">
-                <b>{a.name}</b>
-                <i>{a.tracks.length} tracks</i>
-                <button className="link" onClick={() => addAlbum(a.tracks)}>Add to queue</button>
+          {albums.map((a) => {
+            const img = arts[a.tracks[0].key];
+            return (
+              <div className="sleeve" key={a.name}>
+                <button className={"cover" + (img ? "" : " blank")} onClick={() => startAlbum(a.tracks)}>
+                  {img ? <img src={img} alt="" /> : <span>{a.name}</span>}
+                </button>
+                <div className="cap">
+                  <b>{a.name}</b>
+                  <i>{a.tracks.length} tracks</i>
+                  <button className="link" onClick={() => addAlbum(a.tracks)}>Add to queue</button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
         <div className="ledge" />
         {!albums.length && <p className="empty mid">{lib.length ? "No matches." : "Your library is empty. Load a folder from the deck."}</p>}

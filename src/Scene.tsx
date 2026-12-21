@@ -1,31 +1,33 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 
 export type Spin = { angle: number; speed: number; scrubbing: boolean };
 export const platterRadius = (w: number, h: number) => Math.min(w, h) * 0.34;
 
-const DEPTH = 16;
+const DEPTH = 14;
+const PLATTER_TOP = -9;
 const LIFT = 170;
 const RPM = (100 / 3) * (Math.PI / 30); // 33 1/3 rpm in rad/s
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const out = (t: number) => 1 - Math.pow(1 - t, 3);
 
+/* ---------- textures ---------- */
 function grooveTex() {
   const c = document.createElement("canvas");
   c.width = c.height = 1024;
   const g = c.getContext("2d")!;
   g.fillStyle = "#101010";
   g.fillRect(0, 0, 1024, 1024);
-  for (let r = 186; r < 502; r += 2.0) {
-    g.strokeStyle = `rgba(255,255,255,${0.022 + 0.045 * Math.random()})`;
+  for (let r = 190; r < 500; r += 2.2) {
+    g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * Math.random()})`;
     g.beginPath();
     g.arc(512, 512, r, 0, 7);
     g.stroke();
   }
-  g.strokeStyle = "rgba(0,0,0,.85)";
-  g.lineWidth = 4;
-  for (const r of [300, 368, 438]) {
+  g.strokeStyle = "rgba(0,0,0,.8)";
+  g.lineWidth = 5;
+  for (const r of [300, 365, 435]) {
     g.beginPath();
     g.arc(512, 512, r, 0, 7);
     g.stroke();
@@ -39,22 +41,117 @@ function sheenTex() {
   const c = document.createElement("canvas");
   c.width = c.height = 512;
   const g = c.getContext("2d")!;
-  const k = g.createConicGradient(0.4, 256, 256);
-  const stops: [number, number][] = [[0, 0], [0.07, 0.55], [0.15, 0], [0.5, 0], [0.57, 0.55], [0.65, 0], [1, 0]];
+  const k = g.createConicGradient(0, 256, 256);
+  const stops: [number, number][] = [[0, 0], [0.08, 0.5], [0.16, 0], [0.5, 0], [0.58, 0.5], [0.66, 0], [1, 0]];
   stops.forEach(([p, a]) => k.addColorStop(p, `rgba(255,255,255,${a})`));
   g.fillStyle = k;
   g.fillRect(0, 0, 512, 512);
   return new THREE.CanvasTexture(c);
 }
 
+// platter top: strobe dots + fine ticks printed on the rim
+function platterTex() {
+  const c = document.createElement("canvas");
+  c.width = c.height = 1024;
+  const g = c.getContext("2d")!;
+  g.fillStyle = "#d2d1cc";
+  g.fillRect(0, 0, 1024, 1024);
+  g.strokeStyle = "rgba(23,23,22,.28)";
+  g.lineWidth = 2;
+  for (const r of [466, 509]) {
+    g.beginPath();
+    g.arc(512, 512, r, 0, 7);
+    g.stroke();
+  }
+  g.fillStyle = "#171716";
+  for (let i = 0; i < 120; i++) {
+    const a = (i / 120) * Math.PI * 2;
+    g.beginPath();
+    g.arc(512 + Math.cos(a) * 488, 512 + Math.sin(a) * 488, i % 10 === 0 ? 6 : 3.5, 0, 7);
+    g.fill();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.anisotropy = 8;
+  return t;
+}
+
+function arcText(g: CanvasRenderingContext2D, text: string, r: number, mid: number, bottom: boolean) {
+  let chars = [...text];
+  const width = (cs: string[]) => cs.reduce((a, ch) => a + g.measureText(ch).width, 0) / r;
+  while (chars.length > 3 && width(chars) > 2.5) chars = [...chars.slice(0, -2), "…"];
+  const w = chars.map((ch) => g.measureText(ch).width);
+  let a = bottom ? mid + width(chars) / 2 : mid - width(chars) / 2;
+  chars.forEach((ch, i) => {
+    const half = w[i] / 2 / r;
+    a += bottom ? -half : half;
+    g.save();
+    g.translate(256 + Math.cos(a) * r, 256 + Math.sin(a) * r);
+    g.rotate(a + (bottom ? -Math.PI / 2 : Math.PI / 2));
+    g.fillText(ch, 0, 0);
+    g.restore();
+    a += bottom ? -half : half;
+  });
+}
+
+// plain "test pressing" label for tracks that have no real art anywhere
+function labelTex(artist: string, title: string) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 512;
+  const g = c.getContext("2d")!;
+  g.fillStyle = "#ecebe6";
+  g.fillRect(0, 0, 512, 512);
+  g.fillStyle = "#171716";
+  g.font = "600 30px 'Helvetica Neue', Arial, sans-serif";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  arcText(g, title, 190, -Math.PI / 2, false);
+  if (artist) {
+    g.font = "400 26px 'Helvetica Neue', Arial, sans-serif";
+    arcText(g, artist, 190, Math.PI / 2, true);
+  }
+  g.beginPath();
+  g.arc(256, 256, 7, 0, 7);
+  g.fill();
+  return new THREE.CanvasTexture(c);
+}
+
+function useTex(url: string | null) {
+  const [t, setT] = useState<THREE.Texture | null>(null);
+  useEffect(() => {
+    if (!url) {
+      setT(null);
+      return;
+    }
+    let dead = false;
+    new THREE.TextureLoader().load(url, (tex) => {
+      if (dead) return tex.dispose();
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 8;
+      const im = tex.image as HTMLImageElement;
+      const a = im.width / im.height;
+      tex.center.set(0.5, 0.5);
+      if (a > 1) tex.repeat.set(1 / a, 1); // centre-crop wide images to a square
+      else tex.repeat.set(1, a);
+      setT(tex);
+    });
+    return () => {
+      dead = true;
+    };
+  }, [url]);
+  return t;
+}
+
 type WorldProps = {
   spin: React.MutableRefObject<Spin>;
   playing: boolean;
-  hue: number | null;
   trackKey: string | null;
+  art: string | null;
+  artist: string;
+  title: string;
   onSeated: () => void;
 };
 
+/* ---------- faceplate with a stepped, machined well ---------- */
 function Faceplate({ R }: { R: number }) {
   const { size } = useThree();
   const geo = useMemo(() => {
@@ -68,35 +165,49 @@ function Faceplate({ R }: { R: number }) {
     const hole = new THREE.Path();
     hole.absarc(0, 0, R, 0, Math.PI * 2, true);
     s.holes.push(hole);
-    return new THREE.ExtrudeGeometry(s, { depth: DEPTH, bevelEnabled: false, curveSegments: 128 });
+    return new THREE.ExtrudeGeometry(s, { depth: DEPTH, bevelEnabled: false, curveSegments: 160 });
   }, [size.width, size.height, R]);
   return (
     <group>
       <mesh geometry={geo} position={[0, 0, -DEPTH]} castShadow receiveShadow>
-        <meshStandardMaterial color="#ecebe6" roughness={0.92} />
+        <meshStandardMaterial color="#e8e7e3" roughness={0.9} />
       </mesh>
       <mesh position={[0, 0, -DEPTH]} receiveShadow>
-        <circleGeometry args={[R, 128]} />
-        <meshStandardMaterial color="#d8d7d1" roughness={0.96} />
+        <circleGeometry args={[R, 160]} />
+        <meshStandardMaterial color="#a9a8a3" roughness={0.95} />
+      </mesh>
+      {/* chamfer highlight on the lip, contact shadow at the bottom of the wall */}
+      <mesh position={[0, 0, 0.05]}>
+        <ringGeometry args={[R, R + 2.5, 160]} />
+        <meshBasicMaterial color="#f7f6f2" />
+      </mesh>
+      <mesh position={[0, 0, -DEPTH + 0.05]}>
+        <ringGeometry args={[R * 0.985, R, 160]} />
+        <meshBasicMaterial color="#7d7c77" />
       </mesh>
     </group>
   );
 }
 
-function Vinyl({ R, spin, playing, hue, trackKey, onSeated }: WorldProps & { R: number }) {
+function Deck({ R, spin, playing, trackKey, art, artist, title, onSeated }: WorldProps & { R: number }) {
+  const plat = useRef<THREE.Group>(null!);
   const lift = useRef<THREE.Group>(null!);
   const rot = useRef<THREE.Group>(null!);
   const label = useRef<THREE.MeshStandardMaterial>(null!);
   const s = useRef({ key: null as string | null, phase: "idle" as "idle" | "lift" | "drop", t: 0, has: false });
   const tex = useMemo(grooveTex, []);
   const sheen = useMemo(sheenTex, []);
-  const Rd = R * 0.94;
-  const base = -DEPTH + 2;
+  const pTex = useMemo(platterTex, []);
+  const artTex = useTex(art);
+  const txtTex = useMemo(() => labelTex(artist, title), [artist, title]);
+
+  const Rd = R * 0.9;
+  const platR = R * 0.985;
+  const base = PLATTER_TOP + 1.5;
 
   useFrame((_, dtRaw) => {
     const dt = Math.min(dtRaw, 0.05);
     const st = s.current;
-    const setLabel = () => label.current.color.setHSL((hue ?? 0) / 360, 0.42, 0.56);
 
     if (trackKey !== st.key) {
       st.key = trackKey;
@@ -105,9 +216,8 @@ function Vinyl({ R, spin, playing, hue, trackKey, onSeated }: WorldProps & { R: 
         st.has = false;
         st.phase = "idle";
       } else if (st.has) {
-        st.phase = "lift";
+        st.phase = "lift"; // old disc pops off first
       } else {
-        setLabel();
         st.has = true;
         st.phase = "drop";
       }
@@ -120,7 +230,6 @@ function Vinyl({ R, spin, playing, hue, trackKey, onSeated }: WorldProps & { R: 
       z = k * LIFT;
       tilt = k * 0.18;
       if (st.t >= 1) {
-        setLabel();
         spin.current.angle = 0;
         st.phase = "drop";
         st.t = 0;
@@ -136,9 +245,16 @@ function Vinyl({ R, spin, playing, hue, trackKey, onSeated }: WorldProps & { R: 
       }
     }
 
+    // label shows real art when we have it, otherwise the plain typeset label
+    const want = artTex ?? txtTex;
+    if (st.has && st.phase !== "lift" && label.current.map !== want) {
+      label.current.map = want;
+      label.current.needsUpdate = true;
+    }
+
     const sp = spin.current;
     const target = playing && st.phase === "idle" && st.has ? RPM : 0;
-    sp.speed += (target - sp.speed) * Math.min(1, dt * (target ? 1.8 : 3));
+    sp.speed += (target - sp.speed) * Math.min(1, dt * (target ? 1.8 : 3)); // wind-up / spin-down
     if (!sp.scrubbing) sp.angle += sp.speed * dt;
 
     lift.current.visible = st.has;
@@ -146,68 +262,80 @@ function Vinyl({ R, spin, playing, hue, trackKey, onSeated }: WorldProps & { R: 
     lift.current.rotation.x = tilt;
     lift.current.scale.setScalar(1 + (z / LIFT) * 0.06);
     rot.current.rotation.z = -sp.angle;
+    plat.current.rotation.z = -sp.angle;
   });
 
   return (
-    <group ref={lift}>
-      <group ref={rot}>
-        <mesh castShadow receiveShadow rotation={[Math.PI / 2, 0, 0]}>
-          <cylinderGeometry args={[Rd, Rd, 3, 96]} />
-          <meshStandardMaterial color="#101010" roughness={0.5} />
+    <>
+      {/* platter: a real step down from the faceplate, with strobe dots on the rim */}
+      <group ref={plat}>
+        <mesh position={[0, 0, (PLATTER_TOP - DEPTH) / 2]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
+          <cylinderGeometry args={[platR, platR, PLATTER_TOP + DEPTH, 160]} />
+          <meshStandardMaterial color="#bdbcb7" roughness={0.9} />
         </mesh>
-        <mesh position={[0, 0, 1.52]}>
-          <circleGeometry args={[Rd * 0.995, 96]} />
-          <meshStandardMaterial map={tex} roughness={0.38} />
-        </mesh>
-        <mesh position={[0, 0, 1.6]}>
-          <circleGeometry args={[Rd * 0.3, 64]} />
-          <meshStandardMaterial ref={label} color="#ff4f1f" roughness={0.82} />
-        </mesh>
-        {/* finer label index ring + marker tick */}
-        <mesh position={[0, 0, 1.68]}>
-          <ringGeometry args={[Rd * 0.285, Rd * 0.292, 64]} />
-          <meshBasicMaterial color="#171716" transparent opacity={0.18} />
-        </mesh>
-        <mesh position={[Rd * 0.145, 0, 1.72]}>
-          <planeGeometry args={[Rd * 0.22, 1.8]} />
-          <meshBasicMaterial color="#171716" transparent opacity={0.75} />
-        </mesh>
-        <mesh position={[0, 0, 2]} rotation={[Math.PI / 2, 0, 0]}>
-          <cylinderGeometry args={[3.5, 3.5, 6, 24]} />
-          <meshStandardMaterial color="#ecebe6" roughness={0.5} />
+        <mesh position={[0, 0, PLATTER_TOP + 0.02]} receiveShadow>
+          <circleGeometry args={[platR, 160]} />
+          <meshStandardMaterial map={pTex} roughness={0.9} />
         </mesh>
       </group>
-      {/* static light sheen */}
-      <mesh position={[0, 0, 1.9]}>
-        <circleGeometry args={[Rd * 0.995, 96]} />
-        <meshBasicMaterial map={sheen} transparent opacity={0.18} depthWrite={false} />
-      </mesh>
-    </group>
+
+      <group ref={lift}>
+        <group ref={rot}>
+          <mesh castShadow receiveShadow rotation={[Math.PI / 2, 0, 0]}>
+            <cylinderGeometry args={[Rd, Rd, 3, 128]} />
+            <meshStandardMaterial color="#101010" roughness={0.5} />
+          </mesh>
+          <mesh position={[0, 0, 1.52]}>
+            <circleGeometry args={[Rd * 0.995, 128]} />
+            <meshStandardMaterial map={tex} roughness={0.4} />
+          </mesh>
+          <mesh position={[0, 0, 1.55]}>
+            <ringGeometry args={[Rd * 0.982, Rd * 0.995, 128]} />
+            <meshBasicMaterial color="#2a2a2a" />
+          </mesh>
+          <mesh position={[0, 0, 1.6]}>
+            <circleGeometry args={[Rd * 0.3, 96]} />
+            <meshStandardMaterial ref={label} color="#ffffff" roughness={0.85} />
+          </mesh>
+          <mesh position={[0, 0, 2]} rotation={[Math.PI / 2, 0, 0]}>
+            <cylinderGeometry args={[4, 4, 6, 24]} />
+            <meshStandardMaterial color="#e8e7e3" roughness={0.6} />
+          </mesh>
+        </group>
+        {/* static light sheen: doesn't rotate with the disc */}
+        <mesh position={[0, 0, 1.9]}>
+          <circleGeometry args={[Rd * 0.995, 128]} />
+          <meshBasicMaterial map={sheen} transparent opacity={0.16} depthWrite={false} />
+        </mesh>
+      </group>
+    </>
   );
 }
 
 function World(p: WorldProps) {
   const { size } = useThree();
   const R = platterRadius(size.width, size.height);
+  const b = Math.max(size.width, size.height) * 0.8;
   return (
     <>
-      <color attach="background" args={["#ecebe6"]} />
-      <ambientLight intensity={1.35} />
+      <color attach="background" args={["#e8e7e3"]} />
+      <ambientLight intensity={1.5} />
       <directionalLight
-        position={[-280, 380, 340]}
-        intensity={1.1}
+        position={[-300, 400, 300]}
+        intensity={3.1}
         castShadow
-        shadow-mapSize={[2048, 2048]}
-        shadow-camera-left={-1500}
-        shadow-camera-right={1500}
-        shadow-camera-top={1500}
-        shadow-camera-bottom={-1500}
+        shadow-mapSize={[4096, 4096]}
+        shadow-bias={-0.0004}
+        shadow-normalBias={0.6}
+        shadow-camera-left={-b}
+        shadow-camera-right={b}
+        shadow-camera-top={b}
+        shadow-camera-bottom={-b}
         shadow-camera-near={1}
         shadow-camera-far={1500}
-        shadow-bias={-0.0005}
       />
       <Faceplate R={R} />
-      <Vinyl R={R} {...p} />
+      <Deck R={R} {...p} />
     </>
   );
 }
@@ -215,6 +343,7 @@ function World(p: WorldProps) {
 export default function Scene({ active, ...p }: WorldProps & { active: boolean }) {
   return (
     <Canvas
+      flat
       orthographic
       shadows
       dpr={[1, 2]}
