@@ -3,9 +3,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Scene, { platterRadius } from "./Scene";
 import type { Spin } from "./Scene";
 import QueueBin from "./queue";
-import type { DiscLaunch } from "./queue";
+import type { DiscLaunch, QueueSleeve, QueueTrack } from "./queue";
 import Library from "./Library";
-import type { LibraryTrack, RepeatMode } from "./Library";
+import type { AlbumGroup, LibraryTrack, RepeatMode } from "./Library";
 import { parseName } from "./parse";
 import { AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, pickFolder, scan } from "./tauri";
 import type { RawTrack } from "./tauri";
@@ -14,10 +14,15 @@ import "./App.css";
 type Track = LibraryTrack;
 type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
 type Graph = { ctx: AudioContext; an: AnalyserNode; anL: AnalyserNode; anR: AnalyserNode };
+type QueueItem =
+  | { kind: "release"; id: string; name: string; tracks: Track[]; artKey: string }
+  | { kind: "single"; id: string; name: string; tracks: [Track]; artKey: string };
+
 type Transfer = {
   id: number;
-  trackId: string;
-  trackKey: string;
+  itemId: string;
+  trackIdx: number;
+  artKey: string;
   origin: DiscLaunch;
   title: string;
   artist: string;
@@ -28,10 +33,10 @@ type Transfer = {
 };
 
 const AUDIO = /\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i;
-const SECS_PER_REV = 6; // dragging the record one full turn moves 6 seconds
+const SECS_PER_REV = 6;
 const SET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-/";
 const FLAP_MAX = 20;
-const RPM = (100 / 3) * (Math.PI / 30); // matches Scene.tsx 33 1/3 rpm in rad/s
+const RPM = (100 / 3) * (Math.PI / 30);
 const PULL_MS = 260;
 const ARC_MS = 540;
 const FADE_MS = 100;
@@ -62,19 +67,12 @@ function drawArcText(g: CanvasRenderingContext2D, text: string, cx: number, cy: 
   });
 }
 
-/* ---------- flying vinyl disc matching Scene.tsx proportions & textures 1:1 ---------- */
-function drawVinylDisc(
-  c: HTMLCanvasElement,
-  title: string,
-  artist: string,
-  img: HTMLImageElement | null,
-  targetSize: number
-) {
+function drawVinylDisc(c: HTMLCanvasElement, title: string, artist: string, img: HTMLImageElement | null, targetSize: number) {
   const S = 1024;
   const cx = S / 2;
   const cy = S / 2;
   const grooveScale = 0.995;
-  const labelR = cx * 0.3; // exact match to Scene.tsx Rd * 0.3
+  const labelR = cx * 0.3;
   const spindleR = Math.max(4, (4 / Math.max(40, targetSize / 2)) * cx);
 
   c.width = S;
@@ -82,13 +80,11 @@ function drawVinylDisc(
   const g = c.getContext("2d")!;
   g.clearRect(0, 0, S, S);
 
-  // outer disc cylinder edge
   g.fillStyle = "#101010";
   g.beginPath();
   g.arc(cx, cy, cx, 0, Math.PI * 2);
   g.fill();
 
-  // concentric micro-grooves + silent track gaps matching Scene.tsx grooveTex()
   for (let r = 190; r < 500; r += 2.2) {
     const h = Math.abs(Math.sin(r * 12.9898) * 43758.5453) % 1;
     g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * h})`;
@@ -97,22 +93,13 @@ function drawVinylDisc(
     g.arc(cx, cy, r * grooveScale, 0, Math.PI * 2);
     g.stroke();
   }
-  g.strokeStyle = "rgba(0,0,0,0.8)";
-  g.lineWidth = 5;
-  for (const r of [300, 365, 435]) {
-    g.beginPath();
-    g.arc(cx, cy, r * grooveScale, 0, Math.PI * 2);
-    g.stroke();
-  }
 
-  // subtle outer rim band matching Scene.tsx ringGeometry [Rd*0.982, Rd*0.995]
   g.strokeStyle = "#2a2a2a";
   g.lineWidth = cx * (0.995 - 0.982);
   g.beginPath();
   g.arc(cx, cy, cx * ((0.995 + 0.982) / 2), 0, Math.PI * 2);
   g.stroke();
 
-  // center label (exact Rd * 0.3 radius, square centre-crop or typeset fallback)
   g.save();
   g.beginPath();
   g.arc(cx, cy, labelR, 0, Math.PI * 2);
@@ -144,7 +131,6 @@ function drawVinylDisc(
   }
   g.restore();
 
-  // matte platter spindle matching Scene.tsx (#e8e7e3, radius 4px)
   g.fillStyle = "#e8e7e3";
   g.beginPath();
   g.arc(cx, cy, spindleR, 0, Math.PI * 2);
@@ -160,7 +146,7 @@ function FlyingDisc({
   transfer: Transfer;
   artUrl: string | null;
   spin: React.MutableRefObject<Spin>;
-  onLand: (id: number, trackId: string) => void;
+  onLand: (id: number, itemId: string, trackIdx: number) => void;
 }) {
   const maskRef = useRef<HTMLDivElement>(null);
   const discWrapRef = useRef<HTMLDivElement>(null);
@@ -190,13 +176,9 @@ function FlyingDisc({
     let dead = false;
     const el = new Image();
     if (!artUrl.startsWith("blob:") && !artUrl.startsWith("data:")) el.crossOrigin = "anonymous";
-    el.onload = () => {
-      if (!dead) setImg(el);
-    };
+    el.onload = () => { if (!dead) setImg(el); };
     el.src = artUrl;
-    return () => {
-      dead = true;
-    };
+    return () => { dead = true; };
   }, [artUrl]);
 
   useEffect(() => {
@@ -211,7 +193,6 @@ function FlyingDisc({
     let prev = start;
     let raf = 0;
 
-    // Precompute Phase 1 exit tilt so the disc clears the slot opening without popping at Phase 2
     const o0 = transferRef.current.origin;
     const rOrigin = o0.size / 2;
     const projBottom = (deg: number) => {
@@ -246,35 +227,21 @@ function FlyingDisc({
       }
 
       const o = tr.origin;
-      let cx = o.x;
-      let cy = o.y;
-      let size = o.size;
-      let rotX = 0;
-      let lift = 0;
-      let shadowAlpha = 0;
+      let cx = o.x, cy = o.y, size = o.size, rotX = 0, lift = 0, shadowAlpha = 0;
 
       if (elapsed < PULL_MS) {
-        const p = Math.min(1, elapsed / PULL_MS);
-        const e = easeOutCubic(p);
+        const e = easeOutCubic(Math.min(1, elapsed / PULL_MS));
         cy = o.y + (pullEndY - o.y) * e;
         rotX = -pullTilt * e;
         mask.style.clipPath = `inset(0px 0px ${initClipBottom}px 0px)`;
-        shadowAlpha = 0;
       } else if (elapsed < PULL_MS + ARC_MS) {
         const p = Math.min(1, (elapsed - PULL_MS) / ARC_MS);
         const e = easeInOutCubic(p);
-
-        const p0x = o.x;
-        const p0y = pullEndY;
-        const p2x = tr.targetX;
-        const p2y = tr.targetY;
-        const cpx = (p0x + p2x) * 0.5;
-        const cpy = Math.min(p0y, p2y) - 64;
-
+        const p0x = o.x, p0y = pullEndY, p2x = tr.targetX, p2y = tr.targetY;
+        const cpx = (p0x + p2x) * 0.5, cpy = Math.min(p0y, p2y) - 64;
         const omt = 1 - e;
         cx = omt * omt * p0x + 2 * omt * e * cpx + e * e * p2x;
         cy = omt * omt * p0y + 2 * omt * e * cpy + e * e * p2y;
-
         size = o.size + (tr.targetSize - o.size) * e;
         rotX = -pullTilt * (1 - easeOutCubic(Math.min(1, p / 0.65)));
         lift = Math.sin(p * Math.PI);
@@ -285,17 +252,13 @@ function FlyingDisc({
         cx = tr.targetX;
         cy = tr.targetY;
         size = tr.targetSize;
-        rotX = 0;
-        lift = 0;
         spinRadRef.current += RPM * dt;
         mask.style.clipPath = "none";
-        shadowAlpha = 0;
-
         if (!landedRef.current) {
           landedRef.current = true;
           spinRefObj.current.current.angle = spinRadRef.current;
           spinRefObj.current.current.speed = RPM;
-          onLandRef.current(tr.id, tr.trackId);
+          onLandRef.current(tr.id, tr.itemId, tr.trackIdx);
         }
       }
 
@@ -306,11 +269,8 @@ function FlyingDisc({
 
       wrap.style.transform = `translate3d(${cx - bHalf}px, ${cy - bHalf}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc})`;
       disc.style.transform = `rotate(${(spinRadRef.current * 180) / Math.PI}deg)`;
-
-      const shOffX = 3 + 22 * lift;
-      const shOffY = 4 + 30 * lift;
       sh.style.opacity = String(shadowAlpha);
-      sh.style.transform = `translate3d(${cx - sHalf + shOffX}px, ${cy - sHalf + shOffY}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc * (0.97 + 0.08 * lift)})`;
+      sh.style.transform = `translate3d(${cx - sHalf + 3 + 22 * lift}px, ${cy - sHalf + 4 + 30 * lift}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc * (0.97 + 0.08 * lift)})`;
 
       raf = requestAnimationFrame(frame);
     };
@@ -328,21 +288,12 @@ function FlyingDisc({
         <div
           ref={shadowRef}
           className="fly-shadow"
-          style={{
-            width: shadowSize,
-            height: shadowSize,
-            opacity: 0,
-            transform: `translate3d(${transfer.origin.x - shHalf}px, ${transfer.origin.y - shHalf}px, 0) scale(${initSc})`,
-          }}
+          style={{ width: shadowSize, height: shadowSize, opacity: 0, transform: `translate3d(${transfer.origin.x - shHalf}px, ${transfer.origin.y - shHalf}px, 0) scale(${initSc})` }}
         />
         <div
           ref={discWrapRef}
           className="fly-disc-wrap"
-          style={{
-            width: baseSize,
-            height: baseSize,
-            transform: `translate3d(${transfer.origin.x - half}px, ${transfer.origin.y - half}px, 0) scale(${initSc})`,
-          }}
+          style={{ width: baseSize, height: baseSize, transform: `translate3d(${transfer.origin.x - half}px, ${transfer.origin.y - half}px, 0) scale(${initSc})` }}
         >
           <canvas ref={spinRef} className="fly-disc" />
           <div className="fly-sheen" />
@@ -352,7 +303,7 @@ function FlyingDisc({
   );
 }
 
-/* ---------- split-flap (track index + short title only) ---------- */
+/* ---------- split-flap ---------- */
 function Cell({ ch, delay }: { ch: string; delay: number }) {
   const [shown, setShown] = useState(ch);
   const [k, setK] = useState(0);
@@ -369,16 +320,11 @@ function Cell({ ch, delay }: { ch: string; delay: number }) {
         } else setShown(SET[Math.floor(Math.random() * SET.length)]);
       }, 50);
     }, delay);
-    return () => {
-      clearTimeout(t);
-      clearInterval(id);
-    };
+    return () => { clearTimeout(t); clearInterval(id); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ch]);
   return (
-    <span className={"cell" + (shown === " " ? " blank" : "")}>
-      <b key={k}>{shown}</b>
-    </span>
+    <span className={"cell" + (shown === " " ? " blank" : "")}><b key={k}>{shown}</b></span>
   );
 }
 function Flap({ text, base = 0, min = 5 }: { text: string; base?: number; min?: number }) {
@@ -387,21 +333,24 @@ function Flap({ text, base = 0, min = 5 }: { text: string; base?: number; min?: 
   const cs = [...t];
   return (
     <div className="flap">
-      {Array.from({ length: len }, (_, i) => (
-        <Cell key={i} ch={cs[i] ?? " "} delay={base + i * 35} />
-      ))}
+      {Array.from({ length: len }, (_, i) => <Cell key={i} ch={cs[i] ?? " "} delay={base + i * 35} />)}
     </div>
   );
 }
 
-/* ---------- silkscreened instruments ---------- */
+/* ---------- silkscreened instruments with subtle segmented release ring ---------- */
 function Instruments(p: {
   audio: HTMLAudioElement;
   graph: React.MutableRefObject<Graph | null>;
   spin: React.MutableRefObject<Spin>;
+  bandFracs: number[];
+  trackStartFrac: number;
+  trackSpanFrac: number;
+  releaseTotalDur: number;
+  onSeekReleaseFrac: (frac: number) => void;
   R: number; w: number; h: number; s: number;
 }) {
-  const { audio, graph, spin, R, w, h, s } = p;
+  const { audio, graph, spin, bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur, onSeekReleaseFrac, R, w, h, s } = p;
   const [, tick] = useReducer((x: number) => x + 1, 0);
   const meter = useRef<HTMLCanvasElement>(null);
   const phase = useRef<HTMLCanvasElement>(null);
@@ -414,7 +363,7 @@ function Instruments(p: {
   useEffect(() => {
     let raf = 0;
     const fit = (c: HTMLCanvasElement, cw: number, ch: number) => {
-      const d = (devicePixelRatio || 1) * sRef.current; // css zoom scales the box, so scale the backing store too
+      const d = (devicePixelRatio || 1) * sRef.current;
       if (c.width !== Math.round(cw * d)) {
         c.width = Math.round(cw * d);
         c.height = Math.round(ch * d);
@@ -443,7 +392,6 @@ function Instruments(p: {
         gr.anR.getByteTimeDomainData(tR);
       }
 
-      /* spectrum */
       for (let b = 0; b < 16; b++) {
         let v = 0;
         if (an) {
@@ -461,7 +409,6 @@ function Instruments(p: {
         }
       }
 
-      /* X-Y phase scope (L vs R) */
       pg.strokeStyle = "rgba(23,23,22,.14)";
       pg.lineWidth = 1;
       pg.strokeRect(0.5, 0.5, 111, 111);
@@ -495,7 +442,6 @@ function Instruments(p: {
         pg.fillRect(55, 55, 2, 2);
       }
 
-      /* waveform */
       sg.strokeStyle = "rgba(23,23,22,.25)";
       sg.beginPath();
       sg.moveTo(0, 32);
@@ -520,13 +466,21 @@ function Instruments(p: {
 
   const dur = audio.duration || 0;
   const el = audio.currentTime || 0;
-  const frac = dur ? el / dur : 0;
+  const trackFrac = dur ? Math.min(1, el / dur) : 0;
+  const globalFrac = trackStartFrac + trackFrac * trackSpanFrac;
+  const boundaryTicks = useMemo(
+    () => new Set(bandFracs.map((f) => Math.round(f * 120) % 120)),
+    [bandFracs]
+  );
+
   const cx = w / 2, cy = h / 2, r0 = R + 22;
   const seek = (e: React.PointerEvent) => {
-    if (!dur) return;
+    if (!releaseTotalDur && !dur) return;
     const a = Math.atan2(e.clientY - cy, e.clientX - cx) + Math.PI / 2;
-    audio.currentTime = ((((a / (2 * Math.PI)) % 1) + 1) % 1) * dur;
+    const f = (((a / (2 * Math.PI)) % 1) + 1) % 1;
+    onSeekReleaseFrac(f);
   };
+
   const sr = graph.current?.ctx.sampleRate;
   const row = (k: string, v: string, u?: string) => (
     <div key={k}>
@@ -540,15 +494,22 @@ function Instruments(p: {
       <svg className="ring" width={w} height={h}>
         {Array.from({ length: 120 }, (_, i) => {
           const major = i % 10 === 0;
-          const on = i / 120 < frac;
+          const isBoundary = boundaryTicks.has(i);
+          const pos = i / 120;
+          const isPlayedTrack = pos < trackStartFrac;
+          const isCurrentProgress = pos >= trackStartFrac && pos < globalFrac;
+          const stroke = isCurrentProgress ? "#ff4f1f" : "#171716";
+          const strokeOpacity = isCurrentProgress ? 1 : isPlayedTrack ? 0.85 : isBoundary ? 0.9 : major ? 0.55 : 0.28;
+          const len = isBoundary ? 18 : major ? 14 : 7;
+
           return (
             <line
               key={i}
-              x1={cx} y1={cy - r0} x2={cx} y2={cy - r0 - (major ? 14 : 7)}
+              x1={cx} y1={cy - r0} x2={cx} y2={cy - r0 - len}
               transform={`rotate(${(i / 120) * 360} ${cx} ${cy})`}
-              stroke={on ? "#ff4f1f" : "#171716"}
-              strokeOpacity={on ? 1 : major ? 0.7 : 0.35}
-              strokeWidth={major ? 2 : 1.5}
+              stroke={stroke}
+              strokeOpacity={strokeOpacity}
+              strokeWidth={isBoundary ? 2.5 : major ? 2 : 1.5}
             />
           );
         })}
@@ -582,8 +543,9 @@ function Instruments(p: {
 /* ---------- app ---------- */
 export default function App() {
   const [lib, setLib] = useState<Track[]>([]);
-  const [queue, setQueue] = useState<Track[]>([]);
+  const [queue, setQueue] = useState<QueueItem[]>([]);
   const [idx, setIdx] = useState(0);
+  const [trackIdx, setTrackIdx] = useState(0);
   const [nonce, setNonce] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [view, setView] = useState<"listen" | "library">("listen");
@@ -599,7 +561,7 @@ export default function App() {
   const [edit, setEdit] = useState<{ artist: string; title: string; feat: string } | null>(null);
   const [transfer, setTransfer] = useState<Transfer | null>(null);
   const [sceneHoldNull, setSceneHoldNull] = useState(false);
-  const [pendingTrackId, setPendingTrackId] = useState<string | null>(null);
+  const [pendingItemId, setPendingItemId] = useState<string | null>(null);
   const [instantSeatKey, setInstantSeatKey] = useState<string | null>(null);
 
   const audio = useMemo(() => new Audio(), []);
@@ -616,18 +578,25 @@ export default function App() {
   const busy = useRef(new Set<string>());
   const curUrl = useRef<string | null>(null);
   const seatToken = useRef(0);
-  const curRef = useRef<Track | undefined>(undefined);
-  const queueRef = useRef<Track[]>([]);
+  const curItemRef = useRef<QueueItem | undefined>(undefined);
+  const curTrackRef = useRef<Track | undefined>(undefined);
+  const queueRef = useRef<QueueItem[]>([]);
+  const pendingTrackIdxRef = useRef<number>(0);
+  const pendingSeekSecRef = useRef<number | null>(null);
   const transferRef = useRef<Transfer | null>(null);
   const transferSeq = useRef(0);
   const landFallbackTimer = useRef(0);
   const fadeRemoveTimer = useRef(0);
   const finishFadeRef = useRef(() => {});
 
-  const cur = queue[idx];
-  curRef.current = cur;
+  const curItem = queue[idx];
+  const safeTrackIdx = curItem ? Math.max(0, Math.min(curItem.tracks.length - 1, trackIdx)) : 0;
+  const cur = curItem?.tracks[safeTrackIdx];
+  curItemRef.current = curItem;
+  curTrackRef.current = cur;
   queueRef.current = queue;
   transferRef.current = transfer;
+
   const R = platterRadius(win.w, win.h);
   const scale = Math.max(0.9, Math.min(1.7, Math.min(win.w, win.h) / 820));
 
@@ -637,6 +606,25 @@ export default function App() {
   };
   const ci = cur ? info(cur) : null;
   const liveFrac = audio.duration ? Math.min(1, audio.currentTime / audio.duration) : 0;
+
+  const { bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur } = useMemo(() => {
+    if (!curItem) return { bandFracs: [] as number[], trackStartFrac: 0, trackSpanFrac: 1, releaseTotalDur: 0 };
+    const durs = curItem.tracks.map((t) => Math.max(1, t.duration || 1));
+    const total = durs.reduce((a, b) => a + b, 0);
+    const fracs: number[] = [];
+    let acc = 0;
+    let startF = 0;
+    let spanF = 1;
+    for (let i = 0; i < durs.length; i++) {
+      if (i === safeTrackIdx) {
+        startF = acc / total;
+        spanF = durs[i] / total;
+      }
+      acc += durs[i];
+      if (i < durs.length - 1) fracs.push(acc / total);
+    }
+    return { bandFracs: fracs, trackStartFrac: startF, trackSpanFrac: spanF, releaseTotalDur: total };
+  }, [curItem, safeTrackIdx]);
 
   useEffect(() => {
     const f = () => setWin({ w: innerWidth, h: innerHeight });
@@ -657,13 +645,34 @@ export default function App() {
     clearTimeout(fadeRemoveTimer.current);
   }, []);
 
-  /* ----- transfer overlay coordination ----- */
+  const loadAudioFile = async (t: Track, seekSec: number | null = null) => {
+    const token = ++seatToken.current;
+    try {
+      const url = await fileUrl(t.path, t.mime);
+      if (token !== seatToken.current) return URL.revokeObjectURL(url);
+      if (curUrl.current) URL.revokeObjectURL(curUrl.current);
+      curUrl.current = url;
+      audio.src = url;
+      if (seekSec !== null && seekSec > 0) {
+        const apply = () => {
+          audio.currentTime = seekSec;
+          audio.removeEventListener("loadedmetadata", apply);
+        };
+        if (audio.readyState >= 1) audio.currentTime = seekSec;
+        else audio.addEventListener("loadedmetadata", apply);
+      }
+      if (wantPlay.current) audio.play().catch(() => {});
+    } catch {
+      setNote("Couldn't read that file.");
+    }
+  };
+
   const cancelTransfer = () => {
     transferSeq.current++;
     clearTimeout(landFallbackTimer.current);
     clearTimeout(fadeRemoveTimer.current);
     setSceneHoldNull(false);
-    setPendingTrackId(null);
+    setPendingItemId(null);
     setInstantSeatKey(null);
     setTransfer(null);
   };
@@ -686,39 +695,40 @@ export default function App() {
     if (tr) triggerFadeOut(tr.id);
   };
 
-  const handleExtractStart = (i: number) => {
-    const t = queueRef.current[i];
-    if (!t) return;
+  const handleExtractStart = (i: number, tIdx = 0) => {
+    const it = queueRef.current[i];
+    if (!it) return;
     clearTimeout(landFallbackTimer.current);
     clearTimeout(fadeRemoveTimer.current);
     ensureGraph();
     wantPlay.current = true;
     audio.pause();
     setPlaying(true);
+    pendingTrackIdxRef.current = tIdx;
     setInstantSeatKey(null);
-    setPendingTrackId(t.id);
+    setPendingItemId(it.id);
     setSceneHoldNull(true);
-    ensureArt(t, true);
+    if (it.tracks[0]) ensureArt(it.tracks[0], true);
   };
 
   const handleDiscLaunch = (i: number, origin: DiscLaunch) => {
-    const t = queueRef.current[i];
-    if (!t || t.id !== origin.trackId) {
+    const it = queueRef.current[i];
+    if (!it || it.id !== origin.trackId) {
       setSceneHoldNull(false);
-      setPendingTrackId(null);
+      setPendingItemId(null);
       return;
     }
-    const ti = info(t);
     const id = ++transferSeq.current;
     clearTimeout(landFallbackTimer.current);
     clearTimeout(fadeRemoveTimer.current);
     setTransfer({
       id,
-      trackId: t.id,
-      trackKey: t.key,
+      itemId: it.id,
+      trackIdx: pendingTrackIdxRef.current,
+      artKey: it.artKey,
       origin,
-      title: ti.title,
-      artist: ti.artist,
+      title: it.name,
+      artist: it.tracks[0] ? info(it.tracks[0]).artist : "",
       targetX: win.w / 2,
       targetY: win.h / 2,
       targetSize: R * 1.8,
@@ -726,28 +736,26 @@ export default function App() {
     });
   };
 
-  const handleDiscLand = (id: number, trackId: string) => {
+  const handleDiscLand = (id: number, itemId: string, nextTrackIdx: number) => {
     if (transferRef.current?.id !== id) return;
-    const nextIdx = queueRef.current.findIndex((t) => t.id === trackId);
+    const nextIdx = queueRef.current.findIndex((it) => it.id === itemId);
     if (nextIdx >= 0) {
-      setInstantSeatKey(trackId + ":" + nonce);
-      setPendingTrackId(null);
+      setInstantSeatKey(itemId + ":" + nonce);
+      setPendingItemId(null);
       setSceneHoldNull(false);
       setIdx(nextIdx);
+      setTrackIdx(Math.max(0, Math.min(queueRef.current[nextIdx].tracks.length - 1, nextTrackIdx)));
       setPlaying(true);
     } else {
-      setPendingTrackId(null);
+      setPendingItemId(null);
       setSceneHoldNull(false);
       triggerFadeOut(id);
       return;
     }
     clearTimeout(landFallbackTimer.current);
-    landFallbackTimer.current = window.setTimeout(() => {
-      triggerFadeOut(id);
-    }, LAND_FALLBACK_MS);
+    landFallbackTimer.current = window.setTimeout(() => triggerFadeOut(id), LAND_FALLBACK_MS);
   };
 
-  /* ----- audio graph ----- */
   const ensureGraph = () => {
     if (graph.current) {
       if (graph.current.ctx.state === "suspended") graph.current.ctx.resume();
@@ -785,50 +793,97 @@ export default function App() {
     setPlaying(false);
   };
   const toggle = () => cur && (playing ? pause() : play());
+
   const next = () => {
     cancelTransfer();
+    if (!curItem) return;
     if (repeat === "one" && cur) {
       audio.currentTime = 0;
       audio.play().catch(() => {});
       return;
     }
-    if (idx < queue.length - 1) setIdx(idx + 1);
-    else if (repeat === "all" && queue.length) setIdx(0);
-    else {
+    if (safeTrackIdx < curItem.tracks.length - 1) {
+      const nt = safeTrackIdx + 1;
+      setTrackIdx(nt);
+      wantPlay.current = true;
+      setPlaying(true);
+      loadAudioFile(curItem.tracks[nt]);
+      return;
+    }
+    if (idx < queue.length - 1) {
+      setIdx(idx + 1);
+      setTrackIdx(0);
+    } else if (repeat === "all" && queue.length) {
+      setIdx(0);
+      setTrackIdx(0);
+    } else {
       pause();
       audio.currentTime = 0;
     }
   };
   const prev = () => {
     cancelTransfer();
-    if (audio.currentTime > 3 || idx === 0) audio.currentTime = 0;
-    else setIdx(idx - 1);
+    if (!curItem) return;
+    if (audio.currentTime > 3) {
+      audio.currentTime = 0;
+      return;
+    }
+    if (safeTrackIdx > 0) {
+      const pt = safeTrackIdx - 1;
+      setTrackIdx(pt);
+      wantPlay.current = true;
+      setPlaying(true);
+      loadAudioFile(curItem.tracks[pt]);
+      return;
+    }
+    if (idx > 0) {
+      const prevItem = queue[idx - 1];
+      setIdx(idx - 1);
+      setTrackIdx(Math.max(0, prevItem.tracks.length - 1));
+    } else {
+      audio.currentTime = 0;
+    }
+  };
+
+  const handleSeekReleaseFrac = (frac: number) => {
+    if (!curItem || !curItem.tracks.length) return;
+    const durs = curItem.tracks.map((t) => Math.max(1, t.duration || 1));
+    const total = durs.reduce((a, b) => a + b, 0);
+    let targetSec = frac * total;
+    for (let i = 0; i < curItem.tracks.length; i++) {
+      if (targetSec <= durs[i] || i === curItem.tracks.length - 1) {
+        const clamped = Math.max(0, Math.min(durs[i], targetSec));
+        if (i === safeTrackIdx) {
+          if (audio.duration) audio.currentTime = Math.min(audio.duration, clamped);
+        } else {
+          setTrackIdx(i);
+          pendingSeekSecRef.current = clamped;
+          wantPlay.current = true;
+          setPlaying(true);
+          loadAudioFile(curItem.tracks[i], clamped);
+        }
+        return;
+      }
+      targetSec -= durs[i];
+    }
   };
 
   seated.current = async () => {
     finishFadeRef.current();
-    const t = cur;
+    const t = curTrackRef.current;
     if (!t) return;
-    const token = ++seatToken.current;
-    try {
-      const url = await fileUrl(t.path, t.mime);
-      if (token !== seatToken.current) return URL.revokeObjectURL(url);
-      if (curUrl.current) URL.revokeObjectURL(curUrl.current);
-      curUrl.current = url;
-      audio.src = url;
-      if (wantPlay.current) audio.play().catch(() => {});
-    } catch {
-      setNote("Couldn't read that file.");
-    }
+    const seek = pendingSeekSecRef.current;
+    pendingSeekSecRef.current = null;
+    await loadAudioFile(t, seek);
   };
+
   useEffect(() => {
     audio.pause();
-  }, [cur?.id, nonce, audio]);
+  }, [curItem?.id, nonce, audio]);
   useEffect(() => {
     audio.onended = () => next();
   });
 
-  /* ----- art: embedded -> online -> (you drop one) ----- */
   const setArt = (key: string, url: string) => {
     artsRef.current = { ...artsRef.current, [key]: url };
     setArts(artsRef.current);
@@ -859,7 +914,7 @@ export default function App() {
     setArts(rest);
   };
   const retryArt = async () => {
-    const t = cur;
+    const t = curItem?.tracks[0];
     if (!t) return;
     const i = info(t);
     const start = (metaRef.current[t.key]?.artIndex ?? -1) + 1;
@@ -872,9 +927,9 @@ export default function App() {
     } catch { setNote("Art lookup failed. Check your connection."); }
   };
   useEffect(() => {
-    if (cur) ensureArt(cur, true);
+    if (curItem?.tracks[0]) ensureArt(curItem.tracks[0], true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur?.key]);
+  }, [curItem?.artKey]);
 
   useEffect(() => {
     let un: (() => void) | undefined;
@@ -882,7 +937,7 @@ export default function App() {
       .onDragDropEvent(async (e) => {
         if (e.payload.type !== "drop") return;
         const p = e.payload.paths.find((x) => /\.(jpe?g|png|webp)$/i.test(x));
-        const c = curRef.current;
+        const c = curItemRef.current?.tracks[0];
         if (!p || !c) return;
         try {
           saveMeta(c.key, { art: await importArt(p) });
@@ -897,7 +952,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const albums = useMemo(() => {
+  const albums = useMemo<AlbumGroup[]>(() => {
     const m = new Map<string, Track[]>();
     lib.forEach((t) => {
       const k = t.album || t.folder || "Loose tracks";
@@ -928,15 +983,24 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, lib]);
 
-  /* ----- loading ----- */
-  const startAlbum = (tracks: Track[]) => {
+  const makeReleaseItem = (a: AlbumGroup): QueueItem => ({
+    kind: "release",
+    id: `rel:${a.name}:${a.tracks[0]?.key ?? ""}`,
+    name: a.name,
+    tracks: a.tracks,
+    artKey: a.tracks[0]?.key ?? "",
+  });
+
+  const startAlbum = (a: AlbumGroup) => {
     cancelTransfer();
     ensureGraph();
     wantPlay.current = true;
     audio.pause();
-    queueRef.current = tracks;
-    setQueue(tracks);
+    const item = makeReleaseItem(a);
+    queueRef.current = [item];
+    setQueue([item]);
     setIdx(0);
+    setTrackIdx(0);
     setNonce((n) => n + 1);
     setPlaying(true);
     setView("listen");
@@ -957,7 +1021,16 @@ export default function App() {
     artsRef.current = {};
     setArts({});
     setLib(tracks);
-    startAlbum(tracks);
+
+    const groups = new Map<string, Track[]>();
+    tracks.forEach((t) => {
+      const k = t.album || t.folder || "Loose tracks";
+      const arr = groups.get(k) || [];
+      arr.push(t);
+      groups.set(k, arr);
+    });
+    const firstEntry = [...groups][0];
+    if (firstEntry) startAlbum({ name: firstEntry[0], tracks: firstEntry[1] });
   };
   const loadFolder = async () => {
     try {
@@ -984,7 +1057,6 @@ export default function App() {
     ingest(raws);
   };
 
-  /* ----- queue ----- */
   const reorder = (from: number, to: number) => {
     const qs = queueRef.current;
     if (from === to || to < 0 || to >= qs.length) return;
@@ -998,47 +1070,73 @@ export default function App() {
   };
   const removeAt = (i: number) => {
     const qs = queueRef.current;
-    if (transferRef.current?.trackId === qs[i]?.id || pendingTrackId === qs[i]?.id) cancelTransfer();
+    if (transferRef.current?.itemId === qs[i]?.id || pendingItemId === qs[i]?.id) cancelTransfer();
     const nextQ = qs.filter((_, k) => k !== i);
     queueRef.current = nextQ;
     setQueue(nextQ);
     if (i < idx) setIdx(idx - 1);
+    else if (i === idx) setTrackIdx(0);
   };
-  const jump = (i: number) => {
+  const jump = (i: number, nextTrackIdx?: number) => {
     cancelTransfer();
     ensureGraph();
     wantPlay.current = true;
     setPlaying(true);
-    if (i === idx) audio.play().catch(() => {});
-    else setIdx(i);
+    const it = queueRef.current[i];
+    if (!it) return;
+    const tIdx = nextTrackIdx !== undefined ? Math.max(0, Math.min(it.tracks.length - 1, nextTrackIdx)) : 0;
+    if (i === idx) {
+      if (tIdx === safeTrackIdx) {
+        audio.play().catch(() => {});
+      } else {
+        setTrackIdx(tIdx);
+        loadAudioFile(it.tracks[tIdx]);
+      }
+    } else {
+      setIdx(i);
+      setTrackIdx(tIdx);
+    }
   };
-  const addAlbum = (tracks: Track[]): string[] => {
+  const addAlbum = (a: AlbumGroup): string[] => {
     const qs = queueRef.current;
-    const fresh = tracks.filter((t) => !qs.some((x) => x.id === t.id));
-    if (!fresh.length) {
+    const item = makeReleaseItem(a);
+    if (qs.some((x) => x.id === item.id)) {
       setNote("Already in queue.");
       return [];
     }
-    const nextQ = [...qs, ...fresh];
+    const nextQ = [...qs, item];
     queueRef.current = nextQ;
     setQueue(nextQ);
-    setNote(`Queued ${fresh.length} track${fresh.length === 1 ? "" : "s"}.`);
-    return fresh.map((t) => t.id);
+    setNote(`Queued ${a.name}.`);
+    return [item.id];
   };
-  const playAlbumNext = (tracks: Track[]): string[] => {
+  const playAlbumNext = (a: AlbumGroup): string[] => {
     const qs = queueRef.current;
-    const fresh = tracks.filter((t) => !qs.some((x) => x.id === t.id));
-    if (!fresh.length) {
+    const item = makeReleaseItem(a);
+    if (qs.some((x) => x.id === item.id)) {
       setNote("Already in queue.");
       return [];
     }
-    const nextQ = !qs.length
-      ? fresh
-      : [...qs.slice(0, idx + 1), ...fresh, ...qs.slice(idx + 1)];
+    const nextQ = !qs.length ? [item] : [...qs.slice(0, idx + 1), item, ...qs.slice(idx + 1)];
     queueRef.current = nextQ;
     setQueue(nextQ);
-    setNote(`Playing next: ${fresh.length} track${fresh.length === 1 ? "" : "s"}.`);
-    return fresh.map((t) => t.id);
+    setNote(`Playing next: ${a.name}.`);
+    return [item.id];
+  };
+  const queueSingle = (tr: QueueTrack, artKey: string) => {
+    const fullTrack = lib.find((t) => t.id === tr.id);
+    if (!fullTrack) return;
+    const singleItem: QueueItem = {
+      kind: "single",
+      id: `cut:${fullTrack.id}:${Date.now()}`,
+      name: info(fullTrack).title,
+      tracks: [fullTrack],
+      artKey,
+    };
+    const nextQ = [...queueRef.current, singleItem];
+    queueRef.current = nextQ;
+    setQueue(nextQ);
+    setNote(`Queued cut: ${singleItem.name}.`);
   };
   const shuffleUpcoming = () => {
     const qs = queueRef.current;
@@ -1055,16 +1153,14 @@ export default function App() {
     setNote("Upcoming shuffled.");
   };
   const clearUpcoming = () => {
-    if (!cur) return;
+    if (!curItem) return;
     cancelTransfer();
-    queueRef.current = [cur];
-    setQueue([cur]);
+    queueRef.current = [curItem];
+    setQueue([curItem]);
     setIdx(0);
-    setNote("Cleared upcoming tracks.");
+    setNote("Cleared upcoming releases.");
   };
-  const cycleRepeat = () => {
-    setRepeat((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"));
-  };
+  const cycleRepeat = () => setRepeat((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"));
 
   keys.current = (e) => {
     if ((e.target as HTMLElement).tagName === "INPUT") return;
@@ -1080,7 +1176,6 @@ export default function App() {
     return () => removeEventListener("keydown", f);
   }, []);
 
-  /* ----- drag the record to scrub; click it to play/pause ----- */
   const ang = (e: React.PointerEvent) => {
     const r = e.currentTarget.getBoundingClientRect();
     return Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2));
@@ -1119,13 +1214,31 @@ export default function App() {
     }
   };
 
+  const queueSleeves = useMemo<QueueSleeve[]>(
+    () =>
+      queue.map((it, i) => ({
+        id: it.id,
+        artKey: it.artKey,
+        kind: it.kind,
+        title: it.name,
+        artist: it.tracks[0] ? info(it.tracks[0]).artist : "",
+        duration: it.tracks.reduce((sum, t) => sum + (t.duration || 0), 0),
+        tracks: it.tracks.map((t) => {
+          const ti = info(t);
+          return { id: t.id, key: t.key, title: ti.title, artist: ti.artist, duration: t.duration };
+        }),
+        activeTrackIdx: i === idx ? safeTrackIdx : 0,
+      })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [queue, idx, safeTrackIdx, meta]
+  );
+
   const shownTitle = ci?.title ?? "";
-  const pendingTrack = pendingTrackId ? queue.find((t) => t.id === pendingTrackId) ?? null : null;
-  const pi = pendingTrack ? info(pendingTrack) : null;
-  const sceneTrackKey = sceneHoldNull || !cur ? null : cur.id + ":" + nonce;
-  const sceneArt = pendingTrack ? arts[pendingTrack.key] ?? null : cur ? arts[cur.key] ?? null : null;
-  const sceneArtist = pi ? pi.artist : ci?.artist ?? "";
-  const sceneTitle = pi ? pi.title : shownTitle;
+  const pendingItem = pendingItemId ? queue.find((it) => it.id === pendingItemId) ?? null : null;
+  const sceneTrackKey = sceneHoldNull || !curItem ? null : curItem.id + ":" + nonce;
+  const sceneArt = pendingItem ? arts[pendingItem.artKey] ?? null : curItem ? arts[curItem.artKey] ?? null : null;
+  const sceneArtist = pendingItem ? (pendingItem.tracks[0] ? info(pendingItem.tracks[0]).artist : "") : ci?.artist ?? "";
+  const sceneTitle = pendingItem ? pendingItem.name : shownTitle;
 
   return (
     <div className="app" style={{ ["--R" as string]: R + "px", ["--s" as string]: scale }}>
@@ -1138,6 +1251,7 @@ export default function App() {
           playing={playing}
           trackKey={sceneTrackKey}
           instantSeatKey={instantSeatKey}
+          bandFracs={bandFracs}
           art={sceneArt}
           artist={sceneArtist}
           title={sceneTitle}
@@ -1148,13 +1262,13 @@ export default function App() {
         <div className="stamp">Vivarium / DD-01 / 33.3 RPM</div>
 
         <div className="title">
-          <Flap text={cur ? `${String(idx + 1).padStart(2, "0")}/${String(queue.length).padStart(2, "0")}` : "--/--"} />
+          <Flap text={curItem ? `${String(safeTrackIdx + 1).padStart(2, "0")}/${String(curItem.tracks.length).padStart(2, "0")}` : "--/--"} />
           <Flap text={cur ? shownTitle : "no disc"} base={120} min={6} />
           {cur && shownTitle.length > FLAP_MAX && <p className="full">{shownTitle}</p>}
           <p className="album">
             {cur ? [ci!.artist, ci!.feat && `feat. ${ci!.feat}`].filter(Boolean).join("  ") || "Unknown artist" : "Load a folder to begin"}
           </p>
-          {cur?.album && <p className="album sub">{cur.album}</p>}
+          {curItem?.name && <p className="album sub">{curItem.kind === "single" ? `CUT · ${curItem.name}` : curItem.name}</p>}
           {cur && (
             <div className="tools">
               <button className="link" onClick={() => setEdit({ artist: ci!.artist, title: ci!.title, feat: ci!.feat })}>Edit info</button>
@@ -1183,7 +1297,17 @@ export default function App() {
           <button className="btn" onClick={() => setView("library")}>Library</button>
         </nav>
 
-        <Instruments audio={audio} graph={graph} spin={spin} R={R} w={win.w} h={win.h} s={scale} />
+        <Instruments
+          audio={audio}
+          graph={graph}
+          spin={spin}
+          bandFracs={bandFracs}
+          trackStartFrac={trackStartFrac}
+          trackSpanFrac={trackSpanFrac}
+          releaseTotalDur={releaseTotalDur}
+          onSeekReleaseFrac={handleSeekReleaseFrac}
+          R={R} w={win.w} h={win.h} s={scale}
+        />
 
         <div
           className="scrub"
@@ -1203,16 +1327,16 @@ export default function App() {
 
         <QueueBin
           open={tray}
-          queue={queue}
+          items={queueSleeves}
           idx={idx}
           arts={arts}
           repeat={repeat}
           liveFrac={liveFrac}
-          activeOnPlatterId={!sceneHoldNull && cur ? cur.id : null}
-          flyingId={transfer?.trackId ?? null}
-          info={(t) => info(t as Track)}
+          activeOnPlatterId={!sceneHoldNull && curItem ? curItem.id : null}
+          flyingId={transfer?.itemId ?? null}
           fmt={fmt}
           onJump={jump}
+          onQueueSingle={queueSingle}
           onExtractStart={handleExtractStart}
           onLaunch={handleDiscLaunch}
           onRemove={removeAt}
@@ -1227,7 +1351,7 @@ export default function App() {
         <FlyingDisc
           key={transfer.id}
           transfer={transfer}
-          artUrl={arts[transfer.trackKey] ?? null}
+          artUrl={arts[transfer.artKey] ?? null}
           spin={spin}
           onLand={handleDiscLand}
         />
@@ -1237,14 +1361,14 @@ export default function App() {
         active={view === "library"}
         libCount={lib.length}
         albums={albums}
-        queue={queue}
+        queueItems={queueSleeves}
         idx={idx}
         playing={playing}
         repeat={repeat}
         liveFrac={liveFrac}
         arts={arts}
         query={q}
-        info={info}
+        activeAlbumName={curItem?.name ?? null}
         fmt={fmt}
         onQueryChange={setQ}
         onBack={() => setView("listen")}
@@ -1252,6 +1376,7 @@ export default function App() {
         onStartAlbum={startAlbum}
         onPlayAlbumNext={playAlbumNext}
         onAddAlbum={addAlbum}
+        onQueueSingle={queueSingle}
         onJump={jump}
         onRemove={removeAt}
         onReorder={reorder}

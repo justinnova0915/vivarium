@@ -1,4 +1,5 @@
 // Tauri-free logic: folder scan, tag + cover reading, online cover lookup.
+use image::{imageops, DynamicImage, ImageFormat, RgbImage};
 use lofty::{file::{AudioFile, TaggedFileExt}, picture::PictureType, probe::Probe, tag::Accessor};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -17,7 +18,7 @@ pub struct TrackInfo {
     pub album: Option<String>,
     /// cached path of usable embedded art
     pub art: Option<String>,
-    /// embedded art exists but looks like a video thumbnail (wide / tiny)
+    /// embedded art exists but is too small, portrait-oriented, or unreadable
     pub bad_art: bool,
     pub duration: f64,
 }
@@ -52,6 +53,80 @@ fn save_art(cache: &Path, data: &[u8]) -> Option<String> {
     Some(p.to_string_lossy().into_owned())
 }
 
+/// Average per-channel deviation from the mean for a sampled vertical band.
+/// Low values indicate a nearly solid/flat colour, allowing the band to be
+/// safely discarded without cutting into detailed artwork.
+fn band_flatness(img: &RgbImage, x0: u32, x1: u32) -> f64 {
+    const GRID_X: u32 = 24;
+    const GRID_Y: u32 = 24;
+    if x1 <= x0 || img.height() == 0 {
+        return f64::INFINITY;
+    }
+
+    let width = x1 - x0;
+    let mut samples = Vec::with_capacity((GRID_X * GRID_Y) as usize);
+    let mut sums = [0.0_f64; 3];
+    for gy in 0..GRID_Y {
+        let y = ((gy * (img.height() - 1)) / (GRID_Y - 1).max(1)).min(img.height() - 1);
+        for gx in 0..GRID_X {
+            let x = x0 + ((gx * (width - 1)) / (GRID_X - 1).max(1)).min(width - 1);
+            let px = img.get_pixel(x, y).0;
+            for c in 0..3 {
+                sums[c] += px[c] as f64;
+            }
+            samples.push(px);
+        }
+    }
+
+    let count = samples.len() as f64;
+    let means = [sums[0] / count, sums[1] / count, sums[2] / count];
+    let deviation: f64 = samples
+        .iter()
+        .map(|px| {
+            (0..3).map(|c| (px[c] as f64 - means[c]).abs()).sum::<f64>() / 3.0
+        })
+        .sum();
+    deviation / count
+}
+
+/// A landscape image is treated as a centred-square thumbnail only when BOTH
+/// outer bands are independently close to a flat colour. Detailed side art,
+/// gradients, borders, and overlays therefore prevent automatic cropping.
+fn safe_center_square_crop(img: &RgbImage) -> bool {
+    let (width, height) = img.dimensions();
+    if height < 300 || (width as f64) / (height as f64) < 1.4 {
+        return false;
+    }
+    let side = (width - height) / 2;
+    // Require a meaningful band on each side; avoid borderline crops.
+    if side < (height / 12).max(12) {
+        return false;
+    }
+    const MAX_FLATNESS: f64 = 10.0;
+    band_flatness(img, 0, side) <= MAX_FLATNESS
+        && band_flatness(img, width - side, width) <= MAX_FLATNESS
+}
+
+/// Saves embedded artwork, cropping a centred square only when the left and
+/// right bands are demonstrably flat-colour padding. Otherwise the original
+/// image is preserved.
+fn save_embedded_art(cache: &Path, data: &[u8]) -> Option<String> {
+    // If the decoder does not support an otherwise recognisable embedded image,
+    // preserve the original bytes rather than losing artwork.
+    let Ok(decoded) = image::load_from_memory(data) else {
+        return save_art(cache, data);
+    };
+    let (width, height) = (decoded.width(), decoded.height());
+    if width > height && safe_center_square_crop(&decoded.to_rgb8()) {
+        let x = (width - height) / 2;
+        let square = imageops::crop_imm(&decoded, x, 0, height, height).to_image();
+        let mut png = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(square).write_to(&mut png, ImageFormat::Png).ok()?;
+        return save_art(cache, png.get_ref());
+    }
+    save_art(cache, data)
+}
+
 fn read_track(p: &Path, cache: &Path) -> TrackInfo {
     let name = |s: Option<&std::ffi::OsStr>| s.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut t = TrackInfo {
@@ -79,10 +154,13 @@ fn read_track(p: &Path, cache: &Path) -> TrackInfo {
                 match imagesize::blob_size(pic.data()) {
                     Ok(sz) => {
                         let ratio = sz.width as f64 / sz.height.max(1) as f64;
-                        if ratio > 1.4 || ratio < 0.7 || sz.width < 300 {
-                            t.bad_art = true; // 16:9 YouTube thumbnail or tiny
+                        if ratio < 0.7 || sz.width < 300 || sz.height < 300 {
+                            t.bad_art = true;
                         } else {
-                            t.art = save_art(cache, pic.data());
+                            // Wide images are no longer rejected outright. Crop only
+                            // when both side bands pass the flat-colour safety check.
+                            t.art = save_embedded_art(cache, pic.data());
+                            t.bad_art = t.art.is_none();
                         }
                     }
                     Err(_) => t.bad_art = true,
@@ -217,4 +295,41 @@ pub async fn fetch_art(artist: &str, title: &str, album: &str, attempt: usize, c
 pub fn import_art(src: &Path, cache: &Path) -> Result<String, String> {
     let data = fs::read(src).map_err(|e| e.to_string())?;
     save_art(cache, &data).ok_or_else(|| "could not save image".into())
+}
+
+#[cfg(test)]
+mod artwork_crop_tests {
+    use super::safe_center_square_crop;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn crops_when_both_side_bands_are_flat() {
+        let mut img = RgbImage::from_pixel(640, 360, Rgb([28, 55, 58]));
+        // Add detailed variation only inside the centred 360x360 square.
+        for y in 0..360 {
+            for x in 140..500 {
+                let v = ((x * 3 + y * 5) % 220) as u8;
+                img.put_pixel(x, y, Rgb([v, 255 - v, v / 2]));
+            }
+        }
+        assert!(safe_center_square_crop(&img));
+    }
+
+    #[test]
+    fn does_not_crop_when_either_side_contains_detail() {
+        let mut img = RgbImage::from_pixel(640, 360, Rgb([28, 55, 58]));
+        for y in 0..360 {
+            for x in 0..95 {
+                let v = ((x * 7 + y * 11) % 255) as u8;
+                img.put_pixel(x, y, Rgb([v, 255 - v, v / 2]));
+            }
+        }
+        assert!(!safe_center_square_crop(&img));
+    }
+
+    #[test]
+    fn does_not_crop_square_art() {
+        let img = RgbImage::from_pixel(500, 500, Rgb([28, 55, 58]));
+        assert!(!safe_center_square_crop(&img));
+    }
 }

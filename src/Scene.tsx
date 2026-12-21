@@ -14,26 +14,38 @@ const easeIn = (t: number) => t * t * t;
 const out = (t: number) => 1 - Math.pow(1 - t, 3);
 
 /* ---------- textures ---------- */
-function grooveTex() {
+function grooveTex(bandFracs: number[]) {
   const c = document.createElement("canvas");
   c.width = c.height = 1024;
   const g = c.getContext("2d")!;
   g.fillStyle = "#101010";
   g.fillRect(0, 0, 1024, 1024);
-  for (let r = 190; r < 500; r += 2.2) {
+
+  const rInner = 190;
+  const rOuter = 500;
+  const span = rOuter - rInner;
+
+  for (let r = rInner; r < rOuter; r += 2.2) {
     const h = Math.abs(Math.sin(r * 12.9898) * 43758.5453) % 1;
     g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * h})`;
     g.beginPath();
     g.arc(512, 512, r, 0, 7);
     g.stroke();
   }
-  g.strokeStyle = "rgba(0,0,0,.8)";
-  g.lineWidth = 5;
-  for (const r of [300, 365, 435]) {
-    g.beginPath();
-    g.arc(512, 512, r, 0, 7);
-    g.stroke();
+
+  // Real proportional silent track bands: track 01 starts at the outer edge and spirals inward
+  if (bandFracs.length > 0) {
+    g.strokeStyle = "rgba(0,0,0,0.88)";
+    g.lineWidth = 5;
+    for (const f of bandFracs) {
+      if (f <= 0 || f >= 1) continue;
+      const r = rOuter - f * span;
+      g.beginPath();
+      g.arc(512, 512, r, 0, 7);
+      g.stroke();
+    }
   }
+
   const t = new THREE.CanvasTexture(c);
   t.anisotropy = 8;
   return t;
@@ -151,6 +163,7 @@ type WorldProps = {
   playing: boolean;
   trackKey: string | null;
   instantSeatKey?: string | null;
+  bandFracs?: number[];
   art: string | null;
   artist: string;
   title: string;
@@ -185,7 +198,6 @@ function Faceplate({ R }: { R: number }) {
         <circleGeometry args={[R, 160]} />
         <meshStandardMaterial color="#a9a8a3" roughness={0.95} />
       </mesh>
-      {/* chamfer highlight on the lip, contact shadow at the bottom of the wall */}
       <mesh position={[0, 0, 0.05]}>
         <ringGeometry args={[R, R + 2.5, 160]} />
         <meshBasicMaterial color="#f7f6f2" />
@@ -198,7 +210,18 @@ function Faceplate({ R }: { R: number }) {
   );
 }
 
-function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, onSeated }: WorldProps & { R: number }) {
+function Deck({
+  R,
+  spin,
+  playing,
+  trackKey,
+  instantSeatKey,
+  bandFracs = [],
+  art,
+  artist,
+  title,
+  onSeated,
+}: WorldProps & { R: number }) {
   const plat = useRef<THREE.Group>(null!);
   const lift = useRef<THREE.Group>(null!);
   const rot = useRef<THREE.Group>(null!);
@@ -209,18 +232,19 @@ function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, 
     t: 0,
     has: false,
   });
-  const tex = useMemo(grooveTex, []);
+
+  const bandSig = bandFracs.map((f) => f.toFixed(4)).join(",");
+  const tex = useMemo(() => grooveTex(bandFracs), [bandSig]); // eslint-disable-line react-hooks/exhaustive-deps
   const sheen = useMemo(sheenTex, []);
   const pTex = useMemo(platterTex, []);
   const artTex = useTex(art);
   const txtTex = useMemo(() => labelTex(artist, title), [artist, title]);
 
+  useEffect(() => () => tex.dispose(), [tex]);
   useEffect(() => () => {
-    tex.dispose();
     sheen.dispose();
     pTex.dispose();
-  }, [tex, sheen, pTex]);
-
+  }, [sheen, pTex]);
   useEffect(() => () => txtTex.dispose(), [txtTex]);
 
   const Rd = R * 0.9;
@@ -238,12 +262,11 @@ function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, 
       if (trackKey === null) {
         st.phase = st.has ? "eject" : "idle";
       } else if (instantSeatKey && trackKey === instantSeatKey) {
-        // Disc already flew in via FlyingDisc overlay — land flush at z=0 with matching spin angle
         st.has = true;
         st.phase = "idle";
         justSeated = true;
       } else if (st.has && st.phase !== "eject") {
-        st.phase = "lift"; // old disc pops off first
+        st.phase = "lift";
       } else {
         st.has = true;
         st.phase = "drop";
@@ -288,7 +311,6 @@ function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, 
       }
     }
 
-    // Keep the old disc's label intact while it lifts or ejects off the platter
     const want = artTex ?? txtTex;
     if (st.has && st.phase !== "lift" && st.phase !== "eject" && label.current.map !== want) {
       label.current.map = want;
@@ -297,7 +319,7 @@ function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, 
 
     const sp = spin.current;
     const target = playing && st.phase === "idle" && st.has ? RPM : 0;
-    sp.speed += (target - sp.speed) * Math.min(1, dt * (target ? 1.8 : 3)); // wind-up / spin-down
+    sp.speed += (target - sp.speed) * Math.min(1, dt * (target ? 1.8 : 3));
     if (!sp.scrubbing) sp.angle += sp.speed * dt;
 
     lift.current.visible = st.has;
@@ -312,7 +334,6 @@ function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, 
 
   return (
     <>
-      {/* platter: a real step down from the faceplate, with strobe dots on the rim */}
       <group ref={plat}>
         <mesh position={[0, 0, (PLATTER_TOP - DEPTH) / 2]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
           <cylinderGeometry args={[platR, platR, PLATTER_TOP + DEPTH, 160]} />
@@ -347,7 +368,6 @@ function Deck({ R, spin, playing, trackKey, instantSeatKey, art, artist, title, 
             <meshStandardMaterial color="#e8e7e3" roughness={0.6} />
           </mesh>
         </group>
-        {/* static light sheen: doesn't rotate with the disc */}
         <mesh position={[0, 0, 1.9]}>
           <circleGeometry args={[Rd * 0.995, 128]} />
           <meshBasicMaterial map={sheen} transparent opacity={0.16} depthWrite={false} />

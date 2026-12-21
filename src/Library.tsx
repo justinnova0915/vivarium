@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import QueueBin from "./queue";
-import type { DropTarget, PendingDrop } from "./queue";
+import type { DropTarget, PendingDrop, QueueSleeve, QueueTrack } from "./queue";
 import "./Library.css";
 
 export type LibraryTrack = {
@@ -23,7 +23,7 @@ export type RepeatMode = "off" | "all" | "one";
 
 type FlyCard = {
   key: string;
-  trackId: string;
+  itemId: string;
   art: string | null;
   title: string;
   startX: number;
@@ -51,22 +51,23 @@ type Props = {
   active: boolean;
   libCount: number;
   albums: AlbumGroup[];
-  queue: LibraryTrack[];
+  queueItems: QueueSleeve[];
   idx: number;
   playing: boolean;
   repeat: RepeatMode;
   liveFrac: number;
   arts: Record<string, string>;
   query: string;
-  info: (t: LibraryTrack) => { title: string; artist: string; feat: string };
+  activeAlbumName: string | null;
   fmt: (s: number) => string;
   onQueryChange: (q: string) => void;
   onBack: () => void;
   onLoadFolder: () => void;
-  onStartAlbum: (tracks: LibraryTrack[]) => void;
-  onPlayAlbumNext: (tracks: LibraryTrack[]) => string[];
-  onAddAlbum: (tracks: LibraryTrack[]) => string[];
-  onJump: (i: number) => void;
+  onStartAlbum: (a: AlbumGroup) => void;
+  onPlayAlbumNext: (a: AlbumGroup) => string[];
+  onAddAlbum: (a: AlbumGroup) => string[];
+  onQueueSingle: (track: QueueTrack, artKey: string) => void;
+  onJump: (i: number, trackIdx?: number) => void;
   onRemove: (i: number) => void;
   onReorder: (from: number, to: number) => void;
   onShuffle: () => void;
@@ -74,11 +75,8 @@ type Props = {
   onClear: () => void;
 };
 
-const MAX_FLY = 4;
-const STAGGER_MS = 55;
 const LIFT_MS = 110;
 const ARC_MS = 430;
-const TOTAL_FLY_MS = LIFT_MS + ARC_MS;
 
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
 const easeInOutCubic = (t: number) =>
@@ -93,7 +91,7 @@ function FlySleeve({
   onLand,
 }: {
   card: FlyCard;
-  onLand: (key: string, trackId: string) => void;
+  onLand: (key: string, itemId: string) => void;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const shadowRef = useRef<HTMLDivElement>(null);
@@ -129,7 +127,6 @@ function FlySleeve({
       let cy = c.startY;
       let sc = 1;
       let rotZ = 0;
-      let rotY = 0;
       let lift = 0;
 
       if (elapsed < LIFT_MS) {
@@ -139,7 +136,7 @@ function FlySleeve({
         sc = 1 + 0.05 * e;
         rotZ = c.tiltDeg * e;
         lift = e * 0.65;
-      } else if (elapsed < TOTAL_FLY_MS) {
+      } else if (elapsed < LIFT_MS + ARC_MS) {
         const p = Math.min(1, (elapsed - LIFT_MS) / ARC_MS);
         const e = easeInOutCubic(p);
 
@@ -155,13 +152,11 @@ function FlySleeve({
         cy = omt * omt * p0y + 2 * omt * e * cpy + e * e * p2y;
         sc = 1.05 + (targetScale - 1.05) * e;
         rotZ = c.tiltDeg * (1 - easeOutCubic(Math.min(1, p / 0.72)));
-        // Turns edge-on so it slots straight into the upright 3D spine position
-        rotY = 84 * easeInOutCubic(Math.max(0, (p - 0.1) / 0.9));
         lift = Math.sin(p * Math.PI);
       } else {
         if (!landed) {
           landed = true;
-          onLandRef.current(c.key, c.trackId);
+          onLandRef.current(c.key, c.itemId);
         }
         return;
       }
@@ -171,12 +166,12 @@ function FlySleeve({
       const visScale = sc * (1 + 0.04 * lift);
 
       wrap.style.opacity = "1";
-      wrap.style.transform = `translate3d(${cx - halfW}px, ${cy - halfH}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${visScale}) rotateZ(${rotZ}deg)`;
+      wrap.style.transform = `translate3d(${cx - halfW}px, ${cy - halfH}px, 0) scale(${visScale}) rotateZ(${rotZ}deg)`;
 
       const shOffX = 4 + 18 * lift;
       const shOffY = 6 + 22 * lift;
       sh.style.opacity = String(0.14 + 0.24 * lift);
-      sh.style.transform = `translate3d(${cx - halfW + shOffX}px, ${cy - halfH + shOffY}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${visScale * 0.98}) rotateZ(${rotZ}deg)`;
+      sh.style.transform = `translate3d(${cx - halfW + shOffX}px, ${cy - halfH + shOffY}px, 0) scale(${visScale * 0.98}) rotateZ(${rotZ}deg)`;
 
       raf = requestAnimationFrame(tick);
     };
@@ -187,16 +182,8 @@ function FlySleeve({
 
   return createPortal(
     <div className="lib-fly-layer">
-      <div
-        ref={shadowRef}
-        className="lib-fly-shadow"
-        style={{ width: card.startW, height: card.startH, opacity: 0 }}
-      />
-      <div
-        ref={wrapRef}
-        className={"lib-fly-card" + (card.art ? "" : " blank")}
-        style={{ width: card.startW, height: card.startH, opacity: 0 }}
-      >
+      <div ref={shadowRef} className="lib-fly-shadow" style={{ width: card.startW, height: card.startH, opacity: 0 }} />
+      <div ref={wrapRef} className={"lib-fly-card" + (card.art ? "" : " blank")} style={{ width: card.startW, height: card.startH, opacity: 0 }}>
         {card.art ? <img src={card.art} alt="" /> : <span>{card.title}</span>}
       </div>
     </div>,
@@ -205,7 +192,7 @@ function FlySleeve({
 }
 
 export default function Library(p: Props) {
-  const { active, libCount, albums, queue, idx, playing, repeat, liveFrac, arts, query, info, fmt } = p;
+  const { active, libCount, albums, queueItems, idx, playing, repeat, liveFrac, arts, query, activeAlbumName, fmt } = p;
 
   const [flyCards, setFlyCards] = useState<FlyCard[]>([]);
   const [hiddenIds, setHiddenIds] = useState<string[]>([]);
@@ -219,35 +206,6 @@ export default function Library(p: Props) {
   const originsRef = useRef<LaunchOriginMap>(new Map());
   const dropSeqRef = useRef(0);
   const flySeqRef = useRef(0);
-  const timersRef = useRef<number[]>([]);
-  const queueRef = useRef(queue);
-  queueRef.current = queue;
-
-  const cur = queue[idx];
-  const activeAlbumName = cur ? cur.album || cur.folder || "Loose tracks" : null;
-
-  // Inherit first track's cover art across tracks of the same album inside the 3D horizontal bin
-  const resolvedArts = useMemo(() => {
-    const albumArt: Record<string, string> = {};
-    albums.forEach((a) => {
-      const url = arts[a.tracks[0]?.key];
-      if (url) albumArt[a.name] = url;
-    });
-    const out: Record<string, string> = { ...arts };
-    queue.forEach((t) => {
-      if (!out[t.key]) {
-        const fallback =
-          albumArt[t.album || t.folder || "Loose tracks"] ??
-          (t.album ? albumArt[t.album] : undefined) ??
-          (t.folder ? albumArt[t.folder] : undefined);
-        if (fallback) out[t.key] = fallback;
-      }
-    });
-    return out;
-  }, [albums, queue, arts]);
-
-  const resolvedArtsRef = useRef(resolvedArts);
-  resolvedArtsRef.current = resolvedArts;
 
   const syncRackThumb = () => {
     const rack = rackRef.current;
@@ -263,10 +221,9 @@ export default function Library(p: Props) {
     const ratio = Math.max(0, Math.min(1, rack.scrollLeft / max));
     const rulerW = ruler.clientWidth;
     const thumbW = frac * rulerW;
-    const leftPx = ratio * (rulerW - thumbW);
     thumb.style.opacity = "1";
     thumb.style.width = `${thumbW}px`;
-    thumb.style.transform = `translate3d(${leftPx}px, 0, 0)`;
+    thumb.style.transform = `translate3d(${ratio * (rulerW - thumbW)}px, 0, 0)`;
   };
 
   useEffect(() => {
@@ -290,23 +247,8 @@ export default function Library(p: Props) {
     };
   }, [active, albums.length]);
 
-  useEffect(() => {
-    return () => {
-      timersRef.current.forEach((id) => window.clearTimeout(id));
-      timersRef.current = [];
-    };
-  }, []);
-
-  const schedule = (fn: () => void, ms: number) => {
-    const id = window.setTimeout(() => {
-      timersRef.current = timersRef.current.filter((x) => x !== id);
-      fn();
-    }, ms);
-    timersRef.current.push(id);
-  };
-
-  const revealTrack = useCallback((trackId: string) => {
-    setHiddenIds((prev) => (prev.includes(trackId) ? prev.filter((id) => id !== trackId) : prev));
+  const revealItem = useCallback((itemId: string) => {
+    setHiddenIds((prev) => (prev.includes(itemId) ? prev.filter((id) => id !== itemId) : prev));
   }, []);
 
   const handleDropTargets = useCallback((seq: number, targets: DropTarget[]) => {
@@ -323,39 +265,29 @@ export default function Library(p: Props) {
     const startX = origin.rect.left + origin.rect.width / 2;
     const startY = origin.rect.top + origin.rect.height / 2;
 
-    const newCards: FlyCard[] = targets.map((tg, k) => {
-      const tr = queueRef.current.find((t) => t.id === tg.trackId);
-      const art = (tr ? resolvedArtsRef.current[tr.key] : undefined) ?? origin.art;
-      return {
-        key: `${++flySeqRef.current}:${tg.trackId}`,
-        trackId: tg.trackId,
-        art,
-        title: origin.title,
-        startX,
-        startY,
-        startW: origin.rect.width,
-        startH: origin.rect.height,
-        targetX: tg.x,
-        targetY: tg.y,
-        targetSize: tg.size,
-        delayMs: k * STAGGER_MS,
-        tiltDeg: (k % 2 === 0 ? -1 : 1) * (3.5 + k * 1.1),
-      };
-    });
+    const newCards: FlyCard[] = targets.map((tg, k) => ({
+      key: `${++flySeqRef.current}:${tg.trackId}`,
+      itemId: tg.trackId,
+      art: origin.art,
+      title: origin.title,
+      startX,
+      startY,
+      startW: origin.rect.width,
+      startH: origin.rect.height,
+      targetX: tg.x,
+      targetY: tg.y,
+      targetSize: tg.size,
+      delayMs: k * 55,
+      tiltDeg: (k % 2 === 0 ? -1 : 1) * 3.5,
+    }));
 
     setFlyCards((prev) => [...prev, ...newCards]);
-
-    // Reveal any overflow tracks beyond the first 4 right as the burst settles into the 3D bin
-    origin.ids.slice(MAX_FLY).forEach((trackId, k) => {
-      const ms = (targets.length - 1) * STAGGER_MS + TOTAL_FLY_MS - 120 + k * 35;
-      schedule(() => revealTrack(trackId), Math.max(80, ms));
-    });
-  }, [revealTrack]);
+  }, []);
 
   const launchAlbumAction = (a: AlbumGroup, mode: "end" | "next") => {
     const coverEl = coverRefs.current.get(a.name);
     const rect = coverEl?.getBoundingClientRect() ?? null;
-    const ids = mode === "next" ? p.onPlayAlbumNext(a.tracks) : p.onAddAlbum(a.tracks);
+    const ids = mode === "next" ? p.onPlayAlbumNext(a) : p.onAddAlbum(a);
     if (!ids.length || !rect || prefersReducedMotion() || !active) return;
 
     const seq = ++dropSeqRef.current;
@@ -369,10 +301,10 @@ export default function Library(p: Props) {
     setPendingDrop({ seq, ids });
   };
 
-  const handleFlyLand = useCallback((key: string, trackId: string) => {
+  const handleFlyLand = useCallback((key: string, itemId: string) => {
     setFlyCards((prev) => prev.filter((c) => c.key !== key));
-    revealTrack(trackId);
-  }, [revealTrack]);
+    revealItem(itemId);
+  }, [revealItem]);
 
   const totalLibTracks = useMemo(
     () => albums.reduce((sum, a) => sum + a.tracks.length, 0),
@@ -393,13 +325,7 @@ export default function Library(p: Props) {
             onChange={(e) => p.onQueryChange(e.target.value)}
           />
           {query && (
-            <button
-              className="search-clr"
-              aria-label="Clear search"
-              onClick={() => p.onQueryChange("")}
-            >
-              ×
-            </button>
+            <button className="search-clr" aria-label="Clear search" onClick={() => p.onQueryChange("")}>×</button>
           )}
         </div>
         <div className="lib-meta">
@@ -414,11 +340,8 @@ export default function Library(p: Props) {
           className="rack"
           onScroll={syncRackThumb}
           onWheel={(e) => {
-            if (Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-              e.currentTarget.scrollLeft += e.deltaY;
-            } else {
-              e.currentTarget.scrollLeft += e.deltaX;
-            }
+            if (Math.abs(e.deltaY) >= Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY;
+            else e.currentTarget.scrollLeft += e.deltaX;
           }}
         >
           {albums.map((a, i) => {
@@ -443,7 +366,7 @@ export default function Library(p: Props) {
                         else coverRefs.current.delete(a.name);
                       }}
                       className={"cover" + (img ? "" : " blank")}
-                      onClick={() => p.onStartAlbum(a.tracks)}
+                      onClick={() => p.onStartAlbum(a)}
                       title={`Play ${a.name}`}
                     >
                       {img ? <img src={img} alt="" /> : <span>{a.name}</span>}
@@ -461,12 +384,8 @@ export default function Library(p: Props) {
                       {isPlayingAlbum && <em className="now-tag">{playing ? "ON DECK" : "CUE"}</em>}
                     </i>
                     <div className="cap-acts">
-                      <button className="qbtn" onClick={() => launchAlbumAction(a, "next")}>
-                        Play next
-                      </button>
-                      <button className="qbtn qbtn-queue" onClick={() => launchAlbumAction(a, "end")}>
-                        + Queue
-                      </button>
+                      <button className="qbtn" onClick={() => launchAlbumAction(a, "next")}>Play next</button>
+                      <button className="qbtn qbtn-queue" onClick={() => launchAlbumAction(a, "end")}>+ Queue</button>
                     </div>
                   </div>
                 </div>
@@ -480,38 +399,34 @@ export default function Library(p: Props) {
             <p className="empty">
               {libCount ? "No matching albums or tracks." : "Your library is empty. Load a folder to populate the rack."}
             </p>
-            {!libCount && (
-              <button className="btn go" onClick={p.onLoadFolder}>Load folder</button>
-            )}
+            {!libCount && <button className="btn go" onClick={p.onLoadFolder}>Load folder</button>}
           </div>
         )}
       </section>
 
-      {/* machined shelf ledge separating Library rack from horizontal 3D Queue crate */}
       <div className="ledge">
         <div ref={rulerRef} className="ledge-ruler">
           <div ref={rackThumbRef} className="ledge-thumb" />
         </div>
       </div>
 
-      {/* real Three.js QueueBin mounted horizontally */}
       <section className="lib-queue">
         <QueueBin
           open={active}
           orientation="horizontal"
           variant="embedded"
           title="Queue Rail"
-          queue={queue}
+          items={queueItems}
           idx={idx}
-          arts={resolvedArts}
+          arts={arts}
           repeat={repeat}
           liveFrac={liveFrac}
           hiddenSleeveIds={hiddenIds}
           pendingDrop={pendingDrop}
           onDropTargets={handleDropTargets}
-          info={(t) => info(t as LibraryTrack)}
           fmt={fmt}
           onJump={p.onJump}
+          onQueueSingle={p.onQueueSingle}
           onRemove={p.onRemove}
           onReorder={p.onReorder}
           onShuffle={p.onShuffle}
