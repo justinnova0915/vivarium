@@ -53,7 +53,7 @@
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 28px 14px 120px 14px;
+  padding: 34px 18px 120px 14px;
   scrollbar-width: none;
   background: #cac9c3;
   box-shadow:
@@ -68,19 +68,22 @@
   transition: height 0.28s cubic-bezier(0.2, 0.9, 0.3, 1);
 }
 
-/* upright 3D vinyl jacket */
+/* upright 3D vinyl jacket with physical top slot + side thickness */
 .crate-sleeve {
   position: absolute;
   left: 0;
   right: 0;
   height: 248px;
   background: var(--plate);
-  border: 1px solid rgba(23, 23, 22, 0.22);
-  border-bottom: 4px solid #b5b4ae;
+  border: 1px solid rgba(23, 23, 22, 0.24);
   transform-origin: 50% 0%;
+  /* flat extruded thickness: top-left light casts bottom-right cardboard edge */
   box-shadow:
-    0 2px 0 rgba(23, 23, 22, 0.12),
-    0 10px 18px rgba(23, 23, 22, 0.16);
+    1px 1px 0 #c4c3bd,
+    2px 2px 0 #b8b7b1,
+    3px 3px 0 #adaca6,
+    4px 4px 0 #a2a19b,
+    0 12px 20px rgba(23, 23, 22, 0.18);
   transition:
     transform 0.28s cubic-bezier(0.2, 0.9, 0.3, 1),
     box-shadow 0.28s cubic-bezier(0.2, 0.9, 0.3, 1),
@@ -91,22 +94,56 @@
   flex-direction: column;
 }
 
+/* visible cardboard top lip / hollow slot behind the front face */
+.crate-sleeve::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: -7px;
+  height: 7px;
+  background: #2c2c29; /* dark hollow gap inside the sleeve opening */
+  border: 1px solid rgba(23, 23, 22, 0.35);
+  border-top: 2px solid #dcdbd6; /* back cardboard wall thickness */
+  box-shadow: 4px 0 0 #a2a19b;
+  pointer-events: none;
+  z-index: 0;
+}
+
 .crate-sleeve.on {
   border-color: rgba(23, 23, 22, 0.35);
-  border-bottom: 4px solid #b83714;
+  box-shadow:
+    1px 1px 0 #cf4018,
+    2px 2px 0 #bf3914,
+    3px 3px 0 #ad3211,
+    4px 4px 0 #9c2b0e,
+    0 14px 24px rgba(23, 23, 22, 0.22);
+}
+
+.crate-sleeve.on::before {
+  border-top-color: var(--accent);
+  box-shadow: 4px 0 0 #9c2b0e;
 }
 
 .crate-sleeve.hovered {
   border-color: var(--ink);
   box-shadow:
-    2px 4px 0 #b5b4ae,
-    0 18px 32px rgba(23, 23, 22, 0.28);
+    1px 1px 0 #c4c3bd,
+    2px 2px 0 #b8b7b1,
+    3px 3px 0 #adaca6,
+    4px 4px 0 #a2a19b,
+    5px 5px 0 #96958f,
+    0 22px 36px rgba(23, 23, 22, 0.3);
 }
 .crate-sleeve.on.hovered {
   border-color: var(--accent);
   box-shadow:
-    2px 4px 0 #b83714,
-    0 18px 32px rgba(23, 23, 22, 0.28);
+    1px 1px 0 #cf4018,
+    2px 2px 0 #bf3914,
+    3px 3px 0 #ad3211,
+    4px 4px 0 #9c2b0e,
+    5px 5px 0 #8a250b,
+    0 22px 36px rgba(23, 23, 22, 0.3);
 }
 
 .crate-sleeve.dragging { opacity: 0.45; }
@@ -114,7 +151,7 @@
   border-top: 3px solid var(--accent);
 }
 
-/* actual circular vinyl disc peeking out from behind the top edge */
+/* actual circular vinyl disc peeking out from inside the sleeve opening */
 .vinyl-peek {
   position: absolute;
   left: 50%;
@@ -140,7 +177,7 @@
   transform: translateX(-50%) translateY(-22px);
 }
 .crate-sleeve.hovered .vinyl-peek {
-  transform: translateX(-50%) translateY(-28px);
+  transform: translateX(-50%) translateY(-30px);
 }
 
 /* top cardboard spine / jacket lip */
