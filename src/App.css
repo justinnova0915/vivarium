@@ -237,28 +237,6 @@ button, input { font: inherit; color: inherit; }
   pointer-events: none;
 }
 
-/* library */
-.libhead { position: absolute; left: 40px; right: 40px; top: 40px; display: flex; align-items: center; gap: 16px; }
-.libhead span { margin-left: auto; opacity: 0.6; }
-.search { height: 40px; width: 320px; padding: 0 12px; background: transparent; border: 1px solid var(--ink); border-radius: 0; }
-.rack { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-62%); display: flex; gap: 40px; padding: 0 40px 24px; overflow-x: auto; scrollbar-width: none; }
-.rack::-webkit-scrollbar { display: none; }
-.sleeve { flex: none; width: 220px; }
-.cover {
-  display: block; width: 220px; height: 220px; border: 0; cursor: pointer; padding: 0;
-  box-shadow: 1px 1px 0 #b5b4ae, 2px 2px 0 #b5b4ae, 3px 3px 0 #b5b4ae, 4px 4px 0 #b5b4ae, 5px 5px 0 #b5b4ae;
-  transition: transform 0.15s;
-}
-.cover:hover { transform: translate(-2px, -2px); }
-.cover span { font-size: 96px; font-weight: 600; color: rgba(23, 23, 22, 0.85); }
-.cap { margin-top: 18px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
-.cap b { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-.cap i { font-style: normal; opacity: 0.6; font-size: 12px; }
-.cap-acts { display: flex; gap: 10px; margin-top: 4px; }
-.cap-acts .link { padding-left: 0; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; text-decoration: none; opacity: 0.7; }
-.cap-acts .link:hover { opacity: 1; color: var(--accent); }
-.ledge { position: absolute; left: 0; right: 0; top: calc(50% + 190px); height: 10px; background: var(--well); border-top: 1px solid var(--ink); }
-
 @media (prefers-reduced-motion: reduce) {
   .pane, .read, .phase, .scope, .fly-layer { transition-duration: 0.01s; }
   .cell b { animation: none; }
@@ -275,9 +253,3 @@ button, input { font: inherit; color: inherit; }
 .edit input { width: 100%; height: 32px; padding: 0 8px; background: var(--plate); border: 1px solid var(--ink); border-radius: 0; }
 .edit .btn { height: 34px; padding: 0 14px; }
 .note { position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%); padding: 8px 14px; background: var(--ink); color: var(--plate); z-index: 5; }
-
-/* library covers: real art, or a plain unprinted sleeve */
-.cover { overflow: hidden; }
-.cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.cover.blank { background: #d6d5d0; display: flex; align-items: flex-end; text-align: left; }
-.cover.blank span { padding: 14px; font-size: 16px; font-weight: 600; line-height: 1.2; color: var(--ink); }

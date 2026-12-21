@@ -1,5 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import QueueBin from "./queue";
+import type { DropTarget, PendingDrop } from "./queue";
 import "./Library.css";
 
 export type LibraryTrack = {
@@ -30,21 +32,20 @@ type FlyCard = {
   startH: number;
   targetX: number;
   targetY: number;
-  targetW: number;
+  targetSize: number;
   delayMs: number;
   tiltDeg: number;
 };
 
-type PendingLaunch = {
-  ids: string[];
+type LaunchOrigin = {
   rect: DOMRect;
   art: string | null;
   title: string;
-  mode: "end" | "next";
+  ids: string[];
 };
 
-type SlotRefMap = Map<string, HTMLDivElement>;
-type LeftMap = Map<string, number>;
+type CoverRefMap = Map<string, HTMLButtonElement>;
+type LaunchOriginMap = Map<number, LaunchOrigin>;
 
 type Props = {
   active: boolean;
@@ -75,8 +76,8 @@ type Props = {
 
 const MAX_FLY = 4;
 const STAGGER_MS = 55;
-const LIFT_MS = 120;
-const ARC_MS = 420;
+const LIFT_MS = 110;
+const ARC_MS = 430;
 const TOTAL_FLY_MS = LIFT_MS + ARC_MS;
 
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
@@ -123,11 +124,12 @@ function FlySleeve({
         return;
       }
 
-      const targetScale = c.targetW / Math.max(1, c.startW);
+      const targetScale = c.targetSize / Math.max(1, c.startH);
       let cx = c.startX;
       let cy = c.startY;
       let sc = 1;
-      let rot = 0;
+      let rotZ = 0;
+      let rotY = 0;
       let lift = 0;
 
       if (elapsed < LIFT_MS) {
@@ -135,7 +137,7 @@ function FlySleeve({
         const e = easeOutCubic(p);
         cy = c.startY - 24 * e;
         sc = 1 + 0.05 * e;
-        rot = c.tiltDeg * e;
+        rotZ = c.tiltDeg * e;
         lift = e * 0.65;
       } else if (elapsed < TOTAL_FLY_MS) {
         const p = Math.min(1, (elapsed - LIFT_MS) / ARC_MS);
@@ -152,32 +154,29 @@ function FlySleeve({
         cx = omt * omt * p0x + 2 * omt * e * cpx + e * e * p2x;
         cy = omt * omt * p0y + 2 * omt * e * cpy + e * e * p2y;
         sc = 1.05 + (targetScale - 1.05) * e;
-        rot = c.tiltDeg * (1 - easeOutCubic(Math.min(1, p / 0.72)));
+        rotZ = c.tiltDeg * (1 - easeOutCubic(Math.min(1, p / 0.72)));
+        // Turns edge-on so it slots straight into the upright 3D spine position
+        rotY = 84 * easeInOutCubic(Math.max(0, (p - 0.1) / 0.9));
         lift = Math.sin(p * Math.PI);
       } else {
-        cx = c.targetX;
-        cy = c.targetY;
-        sc = targetScale;
-        rot = 0;
-        lift = 0;
         if (!landed) {
           landed = true;
           onLandRef.current(c.key, c.trackId);
-          return;
         }
+        return;
       }
 
       const halfW = c.startW / 2;
       const halfH = c.startH / 2;
-      const visScale = sc * (1 + 0.05 * lift);
+      const visScale = sc * (1 + 0.04 * lift);
 
       wrap.style.opacity = "1";
-      wrap.style.transform = `translate3d(${cx - halfW}px, ${cy - halfH}px, 0) scale(${visScale}) rotate(${rot}deg)`;
+      wrap.style.transform = `translate3d(${cx - halfW}px, ${cy - halfH}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${visScale}) rotateZ(${rotZ}deg)`;
 
       const shOffX = 4 + 18 * lift;
       const shOffY = 6 + 22 * lift;
-      sh.style.opacity = String(0.16 + 0.28 * lift);
-      sh.style.transform = `translate3d(${cx - halfW + shOffX}px, ${cy - halfH + shOffY}px, 0) scale(${visScale * 0.98}) rotate(${rot}deg)`;
+      sh.style.opacity = String(0.14 + 0.24 * lift);
+      sh.style.transform = `translate3d(${cx - halfW + shOffX}px, ${cy - halfH + shOffY}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${visScale * 0.98}) rotateZ(${rotZ}deg)`;
 
       raf = requestAnimationFrame(tick);
     };
@@ -198,11 +197,7 @@ function FlySleeve({
         className={"lib-fly-card" + (card.art ? "" : " blank")}
         style={{ width: card.startW, height: card.startH, opacity: 0 }}
       >
-        {card.art ? (
-          <img src={card.art} alt="" />
-        ) : (
-          <span>{card.title}</span>
-        )}
+        {card.art ? <img src={card.art} alt="" /> : <span>{card.title}</span>}
       </div>
     </div>,
     document.body
@@ -213,70 +208,74 @@ export default function Library(p: Props) {
   const { active, libCount, albums, queue, idx, playing, repeat, liveFrac, arts, query, info, fmt } = p;
 
   const [flyCards, setFlyCards] = useState<FlyCard[]>([]);
-  const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set());
-  const [settledIds, setSettledIds] = useState<Set<string>>(() => new Set());
-  const [dragIdx, setDragIdx] = useState<number | null>(null);
-  const [overIdx, setOverIdx] = useState<number | null>(null);
+  const [hiddenIds, setHiddenIds] = useState<string[]>([]);
+  const [pendingDrop, setPendingDrop] = useState<PendingDrop | null>(null);
   const [entered, setEntered] = useState(false);
 
   const rackRef = useRef<HTMLDivElement>(null);
+  const rulerRef = useRef<HTMLDivElement>(null);
   const rackThumbRef = useRef<HTMLDivElement>(null);
-  const railRef = useRef<HTMLDivElement>(null);
-  const clampRef = useRef<HTMLDivElement>(null);
-  const slotRefs = useRef<SlotRefMap>(new Map());
-  const coverRefs = useRef<SlotRefMap>(new Map());
-  const prevLeftsRef = useRef<LeftMap>(new Map());
-  const prevClampLeftRef = useRef<number | null>(null);
-  const pendingLaunchRef = useRef<PendingLaunch | null>(null);
+  const coverRefs = useRef<CoverRefMap>(new Map());
+  const originsRef = useRef<LaunchOriginMap>(new Map());
+  const dropSeqRef = useRef(0);
   const flySeqRef = useRef(0);
   const timersRef = useRef<number[]>([]);
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
 
   const cur = queue[idx];
-  const totalQueueSecs = useMemo(
-    () => queue.reduce((sum, t) => sum + (t.duration || 0), 0),
-    [queue]
-  );
+  const activeAlbumName = cur ? cur.album || cur.folder || "Loose tracks" : null;
 
-  // Map album/folder name -> first track's fetched art so queued tracks without own art inherit it cleanly
-  const albumArtMap = useMemo(() => {
-    const m: Record<string, string> = {};
+  // Inherit first track's cover art across tracks of the same album inside the 3D horizontal bin
+  const resolvedArts = useMemo(() => {
+    const albumArt: Record<string, string> = {};
     albums.forEach((a) => {
       const url = arts[a.tracks[0]?.key];
-      if (url) m[a.name] = url;
+      if (url) albumArt[a.name] = url;
     });
-    return m;
-  }, [albums, arts]);
+    const out: Record<string, string> = { ...arts };
+    queue.forEach((t) => {
+      if (!out[t.key]) {
+        const fallback =
+          albumArt[t.album || t.folder || "Loose tracks"] ??
+          (t.album ? albumArt[t.album] : undefined) ??
+          (t.folder ? albumArt[t.folder] : undefined);
+        if (fallback) out[t.key] = fallback;
+      }
+    });
+    return out;
+  }, [albums, queue, arts]);
 
-  const queueArtFor = (t: LibraryTrack) =>
-    arts[t.key] ?? (t.album ? albumArtMap[t.album] : undefined) ?? (t.folder ? albumArtMap[t.folder] : undefined) ?? null;
-
-  const activeAlbumName = cur ? cur.album || cur.folder || "Loose tracks" : null;
+  const resolvedArtsRef = useRef(resolvedArts);
+  resolvedArtsRef.current = resolvedArts;
 
   const syncRackThumb = () => {
     const rack = rackRef.current;
+    const ruler = rulerRef.current;
     const thumb = rackThumbRef.current;
-    if (!rack || !thumb) return;
+    if (!rack || !ruler || !thumb) return;
     const max = rack.scrollWidth - rack.clientWidth;
     if (max <= 2) {
-      thumb.style.width = "100%";
-      thumb.style.transform = "translateX(0)";
+      thumb.style.opacity = "0";
       return;
     }
-    const frac = Math.max(0.1, Math.min(1, rack.clientWidth / rack.scrollWidth));
-    const ratio = rack.scrollLeft / max;
-    const pctW = frac * 100;
-    const leftPx = ratio * (1 - frac) * (rack.parentElement?.clientWidth ?? rack.clientWidth);
-    thumb.style.width = `${pctW}%`;
+    const frac = Math.max(0.08, Math.min(1, rack.clientWidth / rack.scrollWidth));
+    const ratio = Math.max(0, Math.min(1, rack.scrollLeft / max));
+    const rulerW = ruler.clientWidth;
+    const thumbW = frac * rulerW;
+    const leftPx = ratio * (rulerW - thumbW);
+    thumb.style.opacity = "1";
+    thumb.style.width = `${thumbW}px`;
     thumb.style.transform = `translate3d(${leftPx}px, 0, 0)`;
   };
 
   useEffect(() => {
     if (!active) {
       setEntered(false);
-      pendingLaunchRef.current = null;
       setFlyCards([]);
-      setHiddenIds(new Set());
-      setSettledIds(new Set());
+      setHiddenIds([]);
+      setPendingDrop(null);
+      originsRef.current.clear();
       return;
     }
     const raf = requestAnimationFrame(() => {
@@ -306,189 +305,74 @@ export default function Library(p: Props) {
     timersRef.current.push(id);
   };
 
-  const revealTrack = (trackId: string, withSettle: boolean) => {
-    setHiddenIds((prev) => {
-      if (!prev.has(trackId)) return prev;
-      const next = new Set(prev);
-      next.delete(trackId);
-      return next;
-    });
-    if (withSettle) {
-      setSettledIds((prev) => {
-        const next = new Set(prev);
-        next.add(trackId);
-        return next;
-      });
-      schedule(() => {
-        setSettledIds((prev) => {
-          if (!prev.has(trackId)) return prev;
-          const next = new Set(prev);
-          next.delete(trackId);
-          return next;
-        });
-      }, 220);
-    }
-  };
+  const revealTrack = useCallback((trackId: string) => {
+    setHiddenIds((prev) => (prev.includes(trackId) ? prev.filter((id) => id !== trackId) : prev));
+  }, []);
 
-  // FLIP existing horizontal queue cards + launch flying sleeves right after React commits DOM layout
-  useLayoutEffect(() => {
-    const rail = railRef.current;
-    const prevLefts = prevLeftsRef.current;
-    const nextLefts: LeftMap = new Map();
-    const reduced = prefersReducedMotion();
+  const handleDropTargets = useCallback((seq: number, targets: DropTarget[]) => {
+    const origin = originsRef.current.get(seq);
+    originsRef.current.delete(seq);
+    setPendingDrop((curPending) => (curPending?.seq === seq ? null : curPending));
+    if (!origin) return;
 
-    slotRefs.current.forEach((el, id) => {
-      nextLefts.set(id, el.offsetLeft);
-    });
-    const nextClampLeft = clampRef.current ? clampRef.current.offsetLeft : null;
-
-    const pending = pendingLaunchRef.current;
-    const pendingSet = new Set(pending?.ids ?? []);
-
-    if (active && !reduced && prevLefts.size > 0) {
-      slotRefs.current.forEach((el, id) => {
-        if (pendingSet.has(id)) return;
-        const oldX = prevLefts.get(id);
-        const newX = nextLefts.get(id);
-        if (oldX !== undefined && newX !== undefined) {
-          const dx = oldX - newX;
-          if (Math.abs(dx) > 1) {
-            el.animate(
-              [
-                { transform: `translate3d(${dx}px, 0, 0)` },
-                { transform: "translate3d(0, 0, 0)" },
-              ],
-              { duration: 300, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)" }
-            );
-          }
-        }
-      });
-
-      if (clampRef.current && prevClampLeftRef.current !== null && nextClampLeft !== null) {
-        const dx = prevClampLeftRef.current - nextClampLeft;
-        if (Math.abs(dx) > 1) {
-          clampRef.current.animate(
-            [
-              { transform: `translate3d(${dx}px, 0, 0)` },
-              { transform: "translate3d(0, 0, 0)" },
-            ],
-            { duration: 300, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)" }
-          );
-        }
-      }
-    }
-
-    prevLeftsRef.current = nextLefts;
-    prevClampLeftRef.current = nextClampLeft;
-
-    if (!pending || !rail) return;
-    pendingLaunchRef.current = null;
-
-    if (reduced || !active) {
-      setHiddenIds((prev) => {
-        const next = new Set(prev);
-        pending.ids.forEach((id) => next.delete(id));
-        return next;
-      });
+    if (!targets.length || prefersReducedMotion()) {
+      setHiddenIds((prev) => prev.filter((id) => !origin.ids.includes(id)));
       return;
     }
 
-    const firstEl = slotRefs.current.get(pending.ids[0]);
-    const lastId = pending.ids[Math.min(pending.ids.length, MAX_FLY) - 1];
-    const lastEl = slotRefs.current.get(lastId);
+    const startX = origin.rect.left + origin.rect.width / 2;
+    const startY = origin.rect.top + origin.rect.height / 2;
 
-    const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth);
-    let targetScroll = rail.scrollLeft;
-
-    if (firstEl) {
-      if (firstEl.offsetLeft < targetScroll + 20) {
-        targetScroll = firstEl.offsetLeft - 20;
-      }
-      const focusRight = (lastEl ?? firstEl).offsetLeft + (lastEl ?? firstEl).offsetWidth + 38;
-      if (focusRight > targetScroll + rail.clientWidth) {
-        targetScroll = focusRight - rail.clientWidth;
-      }
-    }
-    const finalScrollLeft = Math.max(0, Math.min(maxScroll, targetScroll));
-    const scrollDelta = rail.scrollLeft - finalScrollLeft;
-
-    if (Math.abs(scrollDelta) > 2) {
-      rail.scrollTo({ left: finalScrollLeft, behavior: "smooth" });
-    }
-
-    const startX = pending.rect.left + pending.rect.width / 2;
-    const startY = pending.rect.top + pending.rect.height / 2;
-    const flyingSlice = pending.ids.slice(0, MAX_FLY);
-    const overflowSlice = pending.ids.slice(MAX_FLY);
-    const newCards: FlyCard[] = [];
-
-    flyingSlice.forEach((trackId, k) => {
-      const slotEl = slotRefs.current.get(trackId);
-      if (!slotEl) {
-        revealTrack(trackId, false);
-        return;
-      }
-      const artEl = slotEl.querySelector(".hq-art") as HTMLElement | null;
-      const artRect = artEl ? artEl.getBoundingClientRect() : slotEl.getBoundingClientRect();
-      const targetX = artRect.left + artRect.width / 2 + scrollDelta;
-      const targetY = artRect.top + artRect.height / 2;
-      const trackObj = queue.find((t) => t.id === trackId);
-      const art = (trackObj ? queueArtFor(trackObj) : null) ?? pending.art;
-
-      newCards.push({
-        key: `${++flySeqRef.current}:${trackId}`,
-        trackId,
+    const newCards: FlyCard[] = targets.map((tg, k) => {
+      const tr = queueRef.current.find((t) => t.id === tg.trackId);
+      const art = (tr ? resolvedArtsRef.current[tr.key] : undefined) ?? origin.art;
+      return {
+        key: `${++flySeqRef.current}:${tg.trackId}`,
+        trackId: tg.trackId,
         art,
-        title: pending.title,
+        title: origin.title,
         startX,
         startY,
-        startW: pending.rect.width,
-        startH: pending.rect.height,
-        targetX,
-        targetY,
-        targetW: Math.max(40, artRect.width),
+        startW: origin.rect.width,
+        startH: origin.rect.height,
+        targetX: tg.x,
+        targetY: tg.y,
+        targetSize: tg.size,
         delayMs: k * STAGGER_MS,
         tiltDeg: (k % 2 === 0 ? -1 : 1) * (3.5 + k * 1.1),
-      });
+      };
     });
 
-    if (newCards.length) {
-      setFlyCards((prev) => [...prev, ...newCards]);
-    }
+    setFlyCards((prev) => [...prev, ...newCards]);
 
-    // Overflow tracks (beyond first 4) ripple in cleanly right after the burst lands
-    overflowSlice.forEach((trackId, k) => {
-      const ms = (flyingSlice.length - 1) * STAGGER_MS + TOTAL_FLY_MS - 120 + k * 35;
-      schedule(() => revealTrack(trackId, true), Math.max(80, ms));
+    // Reveal any overflow tracks beyond the first 4 right as the burst settles into the 3D bin
+    origin.ids.slice(MAX_FLY).forEach((trackId, k) => {
+      const ms = (targets.length - 1) * STAGGER_MS + TOTAL_FLY_MS - 120 + k * 35;
+      schedule(() => revealTrack(trackId), Math.max(80, ms));
     });
-  }, [queue, active]);
+  }, [revealTrack]);
 
   const launchAlbumAction = (a: AlbumGroup, mode: "end" | "next") => {
     const coverEl = coverRefs.current.get(a.name);
     const rect = coverEl?.getBoundingClientRect() ?? null;
     const ids = mode === "next" ? p.onPlayAlbumNext(a.tracks) : p.onAddAlbum(a.tracks);
-    if (!ids.length) return;
+    if (!ids.length || !rect || prefersReducedMotion() || !active) return;
 
-    if (!rect || prefersReducedMotion() || !active) return;
-
-    setHiddenIds((prev) => {
-      const next = new Set(prev);
-      ids.forEach((id) => next.add(id));
-      return next;
-    });
-    pendingLaunchRef.current = {
-      ids,
+    const seq = ++dropSeqRef.current;
+    originsRef.current.set(seq, {
       rect,
       art: arts[a.tracks[0]?.key] ?? null,
       title: a.name,
-      mode,
-    };
+      ids,
+    });
+    setHiddenIds((prev) => [...new Set([...prev, ...ids])]);
+    setPendingDrop({ seq, ids });
   };
 
-  const handleFlyLand = (key: string, trackId: string) => {
+  const handleFlyLand = useCallback((key: string, trackId: string) => {
     setFlyCards((prev) => prev.filter((c) => c.key !== key));
-    revealTrack(trackId, true);
-  };
+    revealTrack(trackId);
+  }, [revealTrack]);
 
   const totalLibTracks = useMemo(
     () => albums.reduce((sum, a) => sum + a.tracks.length, 0),
@@ -498,7 +382,6 @@ export default function Library(p: Props) {
   return (
     <div className={"pane library" + (active ? " in" : "") + (entered ? " entered" : "")}>
       <div className="lib-frame" />
-      <div className="lib-grid-lines" />
 
       <header className="libhead">
         <button className="btn" onClick={p.onBack}>Back to deck</button>
@@ -604,151 +487,37 @@ export default function Library(p: Props) {
         )}
       </section>
 
-      {/* machined divider ledge + live rack scroll ruler */}
+      {/* machined shelf ledge separating Library rack from horizontal 3D Queue crate */}
       <div className="ledge">
-        <div className="ledge-ruler">
+        <div ref={rulerRef} className="ledge-ruler">
           <div ref={rackThumbRef} className="ledge-thumb" />
         </div>
       </div>
 
-      {/* recessed horizontal queue staging bay */}
+      {/* real Three.js QueueBin mounted horizontally */}
       <section className="lib-queue">
-        <div className="lib-q-head">
-          <div className="tray-meta">
-            <h2>Queue Rail</h2>
-            <span>{queue.length} · {fmt(totalQueueSecs)}</span>
-          </div>
-          <div className="tray-ctrl">
-            <button className="qbtn" onClick={p.onShuffle} title="Shuffle upcoming">SHF</button>
-            <button
-              className={"qbtn" + (repeat !== "off" ? (repeat === "one" ? " on-accent" : " on") : "")}
-              onClick={p.onCycleRepeat}
-              title={`Repeat: ${repeat}`}
-            >
-              {repeat === "one" ? "RPT 1" : repeat === "all" ? "RPT A" : "RPT"}
-            </button>
-            <button className="qbtn" onClick={p.onClear} title="Clear upcoming">CLR</button>
-          </div>
-        </div>
-
-        <div className="hq-well">
-          <div
-            ref={railRef}
-            className="hq-rail"
-            onWheel={(e) => {
-              if (Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-                e.currentTarget.scrollLeft += e.deltaY;
-              } else {
-                e.currentTarget.scrollLeft += e.deltaX;
-              }
-            }}
-          >
-            <div className="hq-track">
-              {queue.map((t, i) => {
-                const ti = info(t);
-                const img = queueArtFor(t);
-                const isNow = i === idx;
-                const isHidden = hiddenIds.has(t.id);
-                const isSettled = settledIds.has(t.id);
-                const dropCls =
-                  dragIdx !== null && overIdx === i && dragIdx !== i
-                    ? overIdx < dragIdx
-                      ? " drop-before"
-                      : " drop-after"
-                    : "";
-
-                return (
-                  <div
-                    key={t.id}
-                    ref={(el) => {
-                      if (el) slotRefs.current.set(t.id, el);
-                      else slotRefs.current.delete(t.id);
-                    }}
-                    draggable
-                    onDragStart={(e) => {
-                      setDragIdx(i);
-                      e.dataTransfer.effectAllowed = "move";
-                      e.dataTransfer.setData("text/plain", String(i));
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      setOverIdx(i);
-                    }}
-                    onDragLeave={() => setOverIdx((o) => (o === i ? null : o))}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      if (dragIdx !== null) p.onReorder(dragIdx, i);
-                      setDragIdx(null);
-                      setOverIdx(null);
-                    }}
-                    onDragEnd={() => {
-                      setDragIdx(null);
-                      setOverIdx(null);
-                    }}
-                    className={
-                      "hq-slot" +
-                      (dragIdx === i ? " dragging" : "") +
-                      dropCls
-                    }
-                  >
-                    <div
-                      className={
-                        "hq-card" +
-                        (isNow ? " on" : "") +
-                        (isHidden ? " is-hidden" : "") +
-                        (isSettled ? " settled" : "")
-                      }
-                      onClick={() => p.onJump(i)}
-                      title={`${ti.title}${ti.artist ? " — " + ti.artist : ""}`}
-                    >
-                      <div className="hq-vinyl" aria-hidden="true" />
-                      <div className="hq-art">
-                        {img ? (
-                          <img src={img} alt="" />
-                        ) : (
-                          <div className="hq-blank">{ti.title.slice(0, 2).toUpperCase()}</div>
-                        )}
-                        {!isNow && (
-                          <button
-                            className="hq-rm"
-                            aria-label="Remove from queue"
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              p.onRemove(i);
-                            }}
-                          >
-                            ×
-                          </button>
-                        )}
-                        {isNow && (
-                          <div className="hq-prog">
-                            <i style={{ width: `${liveFrac * 100}%` }} />
-                          </div>
-                        )}
-                      </div>
-                      <div className="hq-info">
-                        <span className="hq-idx">{String(i + 1).padStart(2, "0")}</span>
-                        <span className="hq-title">{ti.title}</span>
-                        <span className="hq-dur">{t.duration ? fmt(t.duration) : "--:--"}</span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {/* sliding dark-graphite bookend clamp seated on the twin horizontal rails */}
-              <div ref={clampRef} className="hq-clamp" aria-hidden="true">
-                <i />
-              </div>
-
-              {queue.length === 0 && (
-                <p className="hq-empty">Rail empty — queue an album above to stage discs.</p>
-              )}
-            </div>
-          </div>
-        </div>
+        <QueueBin
+          open={active}
+          orientation="horizontal"
+          variant="embedded"
+          title="Queue Rail"
+          queue={queue}
+          idx={idx}
+          arts={resolvedArts}
+          repeat={repeat}
+          liveFrac={liveFrac}
+          hiddenSleeveIds={hiddenIds}
+          pendingDrop={pendingDrop}
+          onDropTargets={handleDropTargets}
+          info={(t) => info(t as LibraryTrack)}
+          fmt={fmt}
+          onJump={p.onJump}
+          onRemove={p.onRemove}
+          onReorder={p.onReorder}
+          onShuffle={p.onShuffle}
+          onCycleRepeat={p.onCycleRepeat}
+          onClear={p.onClear}
+        />
       </section>
 
       {flyCards.map((card) => (

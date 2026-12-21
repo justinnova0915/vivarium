@@ -4,18 +4,16 @@ import Scene, { platterRadius } from "./Scene";
 import type { Spin } from "./Scene";
 import QueueBin from "./queue";
 import type { DiscLaunch } from "./queue";
+import Library from "./Library";
+import type { LibraryTrack, RepeatMode } from "./Library";
 import { parseName } from "./parse";
 import { AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, pickFolder, scan } from "./tauri";
 import type { RawTrack } from "./tauri";
 import "./App.css";
 
-type Track = {
-  id: string; key: string; path: string; mime: string; folder: string;
-  title: string; artist: string; feat: string; album: string; art: string | null; duration: number;
-};
+type Track = LibraryTrack;
 type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
 type Graph = { ctx: AudioContext; an: AnalyserNode; anL: AnalyserNode; anR: AnalyserNode };
-type RepeatMode = "off" | "all" | "one";
 type Transfer = {
   id: number;
   trackId: string;
@@ -256,7 +254,6 @@ function FlyingDisc({
       let shadowAlpha = 0;
 
       if (elapsed < PULL_MS) {
-        // Phase 1: pull straight up out of the sleeve opening behind the lip clip
         const p = Math.min(1, elapsed / PULL_MS);
         const e = easeOutCubic(p);
         cy = o.y + (pullEndY - o.y) * e;
@@ -264,7 +261,6 @@ function FlyingDisc({
         mask.style.clipPath = `inset(0px 0px ${initClipBottom}px 0px)`;
         shadowAlpha = 0;
       } else if (elapsed < PULL_MS + ARC_MS) {
-        // Phase 2: lift off cleanly along a smooth arc and spin up to 33.3 RPM
         const p = Math.min(1, (elapsed - PULL_MS) / ARC_MS);
         const e = easeInOutCubic(p);
 
@@ -284,10 +280,8 @@ function FlyingDisc({
         lift = Math.sin(p * Math.PI);
         spinRadRef.current += (0.7 + (RPM - 0.7) * e) * dt;
         mask.style.clipPath = "none";
-        // Fades smoothly to 0 right as the disc meets the platter so Scene.tsx's real shadow takes over seamlessly
         shadowAlpha = 0.46 * lift;
       } else {
-        // Phase 3: seated dead-center at exact 1.000x targetSize and 33.3 RPM
         cx = tr.targetX;
         cy = tr.targetY;
         size = tr.targetSize;
@@ -305,7 +299,6 @@ function FlyingDisc({
         }
       }
 
-      // GPU-composited transforms only (zero width/height/filter mutations per frame)
       const drawnSize = size * (1 + 0.06 * lift);
       const sc = drawnSize / tr.targetSize;
       const bHalf = tr.targetSize / 2;
@@ -314,7 +307,6 @@ function FlyingDisc({
       wrap.style.transform = `translate3d(${cx - bHalf}px, ${cy - bHalf}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc})`;
       disc.style.transform = `rotate(${(spinRadRef.current * 180) / Math.PI}deg)`;
 
-      // Matches Scene.tsx top-left light vector (-300, 400, 300) -> (+3, +4) shadow direction
       const shOffX = 3 + 22 * lift;
       const shOffY = 4 + 30 * lift;
       sh.style.opacity = String(shadowAlpha);
@@ -704,7 +696,7 @@ export default function App() {
     audio.pause();
     setPlaying(true);
     setInstantSeatKey(null);
-    setPendingTrackId(t.id); // preload incoming art/label into Scene while old disc ejects
+    setPendingTrackId(t.id);
     setSceneHoldNull(true);
     ensureArt(t, true);
   };
@@ -813,7 +805,6 @@ export default function App() {
     else setIdx(idx - 1);
   };
 
-  // called when the new disc has landed on the platter
   seated.current = async () => {
     finishFadeRef.current();
     const t = cur;
@@ -831,7 +822,7 @@ export default function App() {
     }
   };
   useEffect(() => {
-    audio.pause(); // old disc comes off silent
+    audio.pause();
   }, [cur?.id, nonce, audio]);
   useEffect(() => {
     audio.onended = () => next();
@@ -885,7 +876,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur?.key]);
 
-  // drop an image on the window to set the current track's art
   useEffect(() => {
     let un: (() => void) | undefined;
     getCurrentWebview()
@@ -907,7 +897,20 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // library view: quietly look up art for each album, one at a time
+  const albums = useMemo(() => {
+    const m = new Map<string, Track[]>();
+    lib.forEach((t) => {
+      const k = t.album || t.folder || "Loose tracks";
+      const a = m.get(k) || [];
+      a.push(t);
+      m.set(k, a);
+    });
+    const s = q.trim().toLowerCase();
+    return [...m]
+      .map(([name, tracks]) => ({ name, tracks }))
+      .filter((a) => !s || a.name.toLowerCase().includes(s) || a.tracks.some((t) => `${t.title} ${t.artist}`.toLowerCase().includes(s)));
+  }, [lib, q]);
+
   useEffect(() => {
     if (view !== "library") return;
     let dead = false;
@@ -915,7 +918,7 @@ export default function App() {
       for (const a of albums) {
         if (dead) return;
         const t = a.tracks[0];
-        if (!artsRef.current[t.key]) {
+        if (t && !artsRef.current[t.key]) {
           await ensureArt(t, true);
           await new Promise((r) => setTimeout(r, 300));
         }
@@ -931,6 +934,7 @@ export default function App() {
     ensureGraph();
     wantPlay.current = true;
     audio.pause();
+    queueRef.current = tracks;
     setQueue(tracks);
     setIdx(0);
     setNonce((n) => n + 1);
@@ -982,17 +986,22 @@ export default function App() {
 
   /* ----- queue ----- */
   const reorder = (from: number, to: number) => {
-    if (from === to || to < 0 || to >= queue.length) return;
-    const id = cur?.id;
-    const a = [...queue];
+    const qs = queueRef.current;
+    if (from === to || to < 0 || to >= qs.length) return;
+    const id = qs[idx]?.id;
+    const a = [...qs];
     const [item] = a.splice(from, 1);
     a.splice(to, 0, item);
+    queueRef.current = a;
     setQueue(a);
     setIdx(Math.max(0, a.findIndex((t) => t.id === id)));
   };
   const removeAt = (i: number) => {
-    if (transferRef.current?.trackId === queue[i]?.id || pendingTrackId === queue[i]?.id) cancelTransfer();
-    setQueue(queue.filter((_, k) => k !== i));
+    const qs = queueRef.current;
+    if (transferRef.current?.trackId === qs[i]?.id || pendingTrackId === qs[i]?.id) cancelTransfer();
+    const nextQ = qs.filter((_, k) => k !== i);
+    queueRef.current = nextQ;
+    setQueue(nextQ);
     if (i < idx) setIdx(idx - 1);
   };
   const jump = (i: number) => {
@@ -1003,37 +1012,52 @@ export default function App() {
     if (i === idx) audio.play().catch(() => {});
     else setIdx(i);
   };
-  const addAlbum = (tracks: Track[]) => {
-    const fresh = tracks.filter((t) => !queue.some((x) => x.id === t.id));
-    if (!fresh.length) return setNote("Already in queue.");
-    setQueue((qs) => [...qs, ...fresh]);
+  const addAlbum = (tracks: Track[]): string[] => {
+    const qs = queueRef.current;
+    const fresh = tracks.filter((t) => !qs.some((x) => x.id === t.id));
+    if (!fresh.length) {
+      setNote("Already in queue.");
+      return [];
+    }
+    const nextQ = [...qs, ...fresh];
+    queueRef.current = nextQ;
+    setQueue(nextQ);
     setNote(`Queued ${fresh.length} track${fresh.length === 1 ? "" : "s"}.`);
+    return fresh.map((t) => t.id);
   };
-  const playAlbumNext = (tracks: Track[]) => {
-    const fresh = tracks.filter((t) => !queue.some((x) => x.id === t.id));
-    if (!fresh.length) return setNote("Already in queue.");
-    setQueue((qs) => {
-      if (!qs.length) return fresh;
-      const before = qs.slice(0, idx + 1);
-      const after = qs.slice(idx + 1);
-      return [...before, ...fresh, ...after];
-    });
+  const playAlbumNext = (tracks: Track[]): string[] => {
+    const qs = queueRef.current;
+    const fresh = tracks.filter((t) => !qs.some((x) => x.id === t.id));
+    if (!fresh.length) {
+      setNote("Already in queue.");
+      return [];
+    }
+    const nextQ = !qs.length
+      ? fresh
+      : [...qs.slice(0, idx + 1), ...fresh, ...qs.slice(idx + 1)];
+    queueRef.current = nextQ;
+    setQueue(nextQ);
     setNote(`Playing next: ${fresh.length} track${fresh.length === 1 ? "" : "s"}.`);
+    return fresh.map((t) => t.id);
   };
   const shuffleUpcoming = () => {
-    if (queue.length - (idx + 1) <= 1) return;
-    const head = queue.slice(0, idx + 1);
-    const tail = [...queue.slice(idx + 1)];
+    const qs = queueRef.current;
+    if (qs.length - (idx + 1) <= 1) return;
+    const head = qs.slice(0, idx + 1);
+    const tail = [...qs.slice(idx + 1)];
     for (let i = tail.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [tail[i], tail[j]] = [tail[j], tail[i]];
     }
-    setQueue([...head, ...tail]);
+    const nextQ = [...head, ...tail];
+    queueRef.current = nextQ;
+    setQueue(nextQ);
     setNote("Upcoming shuffled.");
   };
   const clearUpcoming = () => {
     if (!cur) return;
     cancelTransfer();
+    queueRef.current = [cur];
     setQueue([cur]);
     setIdx(0);
     setNote("Cleared upcoming tracks.");
@@ -1094,20 +1118,6 @@ export default function App() {
       if (r.was) audio.play().catch(() => {});
     }
   };
-
-  const albums = useMemo(() => {
-    const m = new Map<string, Track[]>();
-    lib.forEach((t) => {
-      const k = t.album || t.folder || "Loose tracks";
-      const a = m.get(k) || [];
-      a.push(t);
-      m.set(k, a);
-    });
-    const s = q.trim().toLowerCase();
-    return [...m]
-      .map(([name, tracks]) => ({ name, tracks }))
-      .filter((a) => !s || a.name.toLowerCase().includes(s) || a.tracks.some((t) => `${t.title} ${t.artist}`.toLowerCase().includes(s)));
-  }, [lib, q]);
 
   const shownTitle = ci?.title ?? "";
   const pendingTrack = pendingTrackId ? queue.find((t) => t.id === pendingTrackId) ?? null : null;
@@ -1223,36 +1233,32 @@ export default function App() {
         />
       )}
 
-      <div className={"pane library" + (view === "library" ? " in" : "")}>
-        <header className="libhead">
-          <button className="btn" onClick={() => setView("listen")}>Back to deck</button>
-          <input className="search" placeholder="Search albums, artists and tracks" value={q} onChange={(e) => setQ(e.target.value)} />
-          <span>{albums.length} albums</span>
-        </header>
-        <div className="rack" onWheel={(e) => (e.currentTarget.scrollLeft += e.deltaY + e.deltaX)}>
-          {albums.map((a) => {
-            const img = arts[a.tracks[0].key];
-            const albumDur = a.tracks.reduce((sum, t) => sum + (t.duration || 0), 0);
-            return (
-              <div className="sleeve" key={a.name}>
-                <button className={"cover" + (img ? "" : " blank")} onClick={() => startAlbum(a.tracks)}>
-                  {img ? <img src={img} alt="" /> : <span>{a.name}</span>}
-                </button>
-                <div className="cap">
-                  <b>{a.name}</b>
-                  <i>{a.tracks.length} tracks{albumDur ? ` · ${fmt(albumDur)}` : ""}</i>
-                  <div className="cap-acts">
-                    <button className="link" onClick={() => playAlbumNext(a.tracks)}>Play next</button>
-                    <button className="link" onClick={() => addAlbum(a.tracks)}>Queue</button>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-        <div className="ledge" />
-        {!albums.length && <p className="empty mid">{lib.length ? "No matches." : "Your library is empty. Load a folder from the deck."}</p>}
-      </div>
+      <Library
+        active={view === "library"}
+        libCount={lib.length}
+        albums={albums}
+        queue={queue}
+        idx={idx}
+        playing={playing}
+        repeat={repeat}
+        liveFrac={liveFrac}
+        arts={arts}
+        query={q}
+        info={info}
+        fmt={fmt}
+        onQueryChange={setQ}
+        onBack={() => setView("listen")}
+        onLoadFolder={loadFolder}
+        onStartAlbum={startAlbum}
+        onPlayAlbumNext={playAlbumNext}
+        onAddAlbum={addAlbum}
+        onJump={jump}
+        onRemove={removeAt}
+        onReorder={reorder}
+        onShuffle={shuffleUpcoming}
+        onCycleRepeat={cycleRepeat}
+        onClear={clearUpcoming}
+      />
     </div>
   );
 }
