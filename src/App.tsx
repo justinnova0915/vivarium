@@ -2,6 +2,7 @@ import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Scene, { platterRadius } from "./Scene";
 import type { Spin } from "./Scene";
+import QueueBin from "./queue";
 import { parseName } from "./parse";
 import { AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, pickFolder, scan } from "./tauri";
 import type { RawTrack } from "./tauri";
@@ -9,17 +10,18 @@ import "./App.css";
 
 type Track = {
   id: string; key: string; path: string; mime: string; folder: string;
-  title: string; artist: string; feat: string; album: string; art: string | null;
+  title: string; artist: string; feat: string; album: string; art: string | null; duration: number;
 };
 type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
-type Graph = { ctx: AudioContext; an: AnalyserNode };
+type Graph = { ctx: AudioContext; an: AnalyserNode; anL: AnalyserNode; anR: AnalyserNode };
+type RepeatMode = "off" | "all" | "one";
 
 const AUDIO = /\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i;
 const SECS_PER_REV = 6; // dragging the record one full turn moves 6 seconds
 const SET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-/";
 const FLAP_MAX = 20;
 const fmt = (s: number) => {
-  if (!isFinite(s)) s = 0;
+  if (!isFinite(s) || s < 0) s = 0;
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 };
 
@@ -75,6 +77,7 @@ function Instruments(p: {
   const { audio, graph, spin, R, w, h, s } = p;
   const [, tick] = useReducer((x: number) => x + 1, 0);
   const meter = useRef<HTMLCanvasElement>(null);
+  const phase = useRef<HTMLCanvasElement>(null);
   const scope = useRef<HTMLCanvasElement>(null);
   const lv = useRef<number[]>(Array(16).fill(0));
   const peak = useRef(-90);
@@ -95,15 +98,25 @@ function Instruments(p: {
       return g;
     };
     const loop = () => {
-      const an = graph.current?.an;
+      const gr = graph.current;
+      const an = gr?.an;
       const mg = fit(meter.current!, 112, 168);
+      const pg = fit(phase.current!, 112, 112);
       const sg = fit(scope.current!, 240, 64);
+
       const f = new Uint8Array(an ? an.frequencyBinCount : 0);
       const t = new Uint8Array(an ? an.fftSize : 0);
-      if (an) {
+      const tL = new Uint8Array(gr ? gr.anL.fftSize : 0);
+      const tR = new Uint8Array(gr ? gr.anR.fftSize : 0);
+
+      if (an && gr) {
         an.getByteFrequencyData(f);
         an.getByteTimeDomainData(t);
+        gr.anL.getByteTimeDomainData(tL);
+        gr.anR.getByteTimeDomainData(tR);
       }
+
+      /* spectrum */
       for (let b = 0; b < 16; b++) {
         let v = 0;
         if (an) {
@@ -120,6 +133,42 @@ function Instruments(p: {
           mg.fillRect(b * 7, 168 - (k + 1) * 7 + 1, 5, 5);
         }
       }
+
+      /* X-Y phase scope (L vs R) */
+      pg.strokeStyle = "rgba(23,23,22,.14)";
+      pg.lineWidth = 1;
+      pg.strokeRect(0.5, 0.5, 111, 111);
+      pg.beginPath();
+      pg.moveTo(56, 0); pg.lineTo(56, 112);
+      pg.moveTo(0, 56); pg.lineTo(112, 56);
+      pg.stroke();
+      pg.setLineDash([2, 3]);
+      pg.beginPath();
+      pg.moveTo(0, 0); pg.lineTo(112, 112);
+      pg.moveTo(112, 0); pg.lineTo(0, 112);
+      pg.stroke();
+      pg.setLineDash([]);
+
+      if (gr && tL.length) {
+        pg.strokeStyle = "rgba(23,23,22,.75)";
+        pg.lineWidth = 1;
+        pg.beginPath();
+        const step = Math.max(1, Math.floor(tL.length / 256));
+        for (let i = 0; i < tL.length; i += step) {
+          const l = (tL[i] - 128) / 128;
+          const r = (tR[i] - 128) / 128;
+          const x = 56 + (r - l) * 38;
+          const y = 56 - (r + l) * 38;
+          if (i === 0) pg.moveTo(x, y);
+          else pg.lineTo(x, y);
+        }
+        pg.stroke();
+      } else {
+        pg.fillStyle = "#171716";
+        pg.fillRect(55, 55, 2, 2);
+      }
+
+      /* waveform */
       sg.strokeStyle = "rgba(23,23,22,.25)";
       sg.beginPath();
       sg.moveTo(0, 32);
@@ -176,6 +225,10 @@ function Instruments(p: {
             />
           );
         })}
+        <text x={cx} y={cy - r0 - 22} textAnchor="middle">000</text>
+        <text x={cx + r0 + 26} y={cy + 3} textAnchor="start">090</text>
+        <text x={cx} y={cy + r0 + 28} textAnchor="middle">180</text>
+        <text x={cx - r0 - 26} y={cy + 3} textAnchor="end">270</text>
         <circle
           className="seek" cx={cx} cy={cy} r={r0 + 8} fill="none" stroke="transparent" strokeWidth={34}
           onPointerDown={(e) => {
@@ -193,6 +246,7 @@ function Instruments(p: {
         {row("Peak", peak.current > -89 ? peak.current.toFixed(1) : "-inf", "dB")}
       </dl>
       <div className="meters"><canvas ref={meter} style={{ width: 112, height: 168 }} /><span>Spectrum</span></div>
+      <div className="phase"><canvas ref={phase} style={{ width: 112, height: 112 }} /><span>Phase (L/R)</span></div>
       <div className="scope"><canvas ref={scope} style={{ width: 240, height: 64 }} /><span>Waveform</span></div>
     </>
   );
@@ -207,6 +261,7 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [view, setView] = useState<"listen" | "library">("listen");
   const [tray, setTray] = useState(false);
+  const [repeat, setRepeat] = useState<RepeatMode>("off");
   const [q, setQ] = useState("");
   const [win, setWin] = useState({ w: innerWidth, h: innerHeight });
   const [meta, setMeta] = useState<Record<string, Meta>>(() => {
@@ -242,6 +297,7 @@ export default function App() {
     return { title: m.title ?? t.title, artist: m.artist ?? t.artist, feat: m.feat ?? t.feat };
   };
   const ci = cur ? info(cur) : null;
+  const liveFrac = audio.duration ? Math.min(1, audio.currentTime / audio.duration) : 0;
 
   useEffect(() => {
     const f = () => setWin({ w: innerWidth, h: innerHeight });
@@ -269,9 +325,20 @@ export default function App() {
     const an = ctx.createAnalyser();
     an.fftSize = 2048;
     an.smoothingTimeConstant = 0.7;
+
+    const split = ctx.createChannelSplitter(2);
+    const anL = ctx.createAnalyser();
+    const anR = ctx.createAnalyser();
+    anL.fftSize = 512;
+    anR.fftSize = 512;
+
     src.connect(an);
     an.connect(ctx.destination);
-    graph.current = { ctx, an };
+    src.connect(split);
+    split.connect(anL, 0);
+    split.connect(anR, 1);
+
+    graph.current = { ctx, an, anL, anR };
   };
   const play = () => {
     ensureGraph();
@@ -286,7 +353,13 @@ export default function App() {
   };
   const toggle = () => cur && (playing ? pause() : play());
   const next = () => {
+    if (repeat === "one" && cur) {
+      audio.currentTime = 0;
+      audio.play().catch(() => {});
+      return;
+    }
     if (idx < queue.length - 1) setIdx(idx + 1);
+    else if (repeat === "all" && queue.length) setIdx(0);
     else {
       pause();
       audio.currentTime = 0;
@@ -424,6 +497,7 @@ export default function App() {
       return {
         id: `${i}:${r.path}`, key: r.path, path: r.path, mime: AUDIO_MIME[ext] ?? "audio/mpeg", folder: r.folder,
         title: p.title, artist: r.artist || p.artist, feat: p.feat, album: r.album || "", art: r.art,
+        duration: r.duration || 0,
       };
     });
     if (!tracks.length) return setNote("No audio files found in that folder.");
@@ -459,12 +533,12 @@ export default function App() {
   };
 
   /* ----- queue ----- */
-  const move = (i: number, d: number) => {
-    const j = i + d;
-    if (j < 0 || j >= queue.length) return;
+  const reorder = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= queue.length) return;
     const id = cur?.id;
     const a = [...queue];
-    [a[i], a[j]] = [a[j], a[i]];
+    const [item] = a.splice(from, 1);
+    a.splice(to, 0, item);
     setQueue(a);
     setIdx(Math.max(0, a.findIndex((t) => t.id === id)));
   };
@@ -479,8 +553,43 @@ export default function App() {
     if (i === idx) audio.play().catch(() => {});
     else setIdx(i);
   };
-  const addAlbum = (tracks: Track[]) =>
-    setQueue((qs) => [...qs, ...tracks.filter((t) => !qs.some((x) => x.id === t.id))]);
+  const addAlbum = (tracks: Track[]) => {
+    const fresh = tracks.filter((t) => !queue.some((x) => x.id === t.id));
+    if (!fresh.length) return setNote("Already in queue.");
+    setQueue((qs) => [...qs, ...fresh]);
+    setNote(`Queued ${fresh.length} track${fresh.length === 1 ? "" : "s"}.`);
+  };
+  const playAlbumNext = (tracks: Track[]) => {
+    const fresh = tracks.filter((t) => !queue.some((x) => x.id === t.id));
+    if (!fresh.length) return setNote("Already in queue.");
+    setQueue((qs) => {
+      if (!qs.length) return fresh;
+      const before = qs.slice(0, idx + 1);
+      const after = qs.slice(idx + 1);
+      return [...before, ...fresh, ...after];
+    });
+    setNote(`Playing next: ${fresh.length} track${fresh.length === 1 ? "" : "s"}.`);
+  };
+  const shuffleUpcoming = () => {
+    if (queue.length - (idx + 1) <= 1) return;
+    const head = queue.slice(0, idx + 1);
+    const tail = [...queue.slice(idx + 1)];
+    for (let i = tail.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [tail[i], tail[j]] = [tail[j], tail[i]];
+    }
+    setQueue([...head, ...tail]);
+    setNote("Upcoming shuffled.");
+  };
+  const clearUpcoming = () => {
+    if (!cur) return;
+    setQueue([cur]);
+    setIdx(0);
+    setNote("Cleared upcoming tracks.");
+  };
+  const cycleRepeat = () => {
+    setRepeat((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"));
+  };
 
   keys.current = (e) => {
     if ((e.target as HTMLElement).tagName === "INPUT") return;
@@ -567,6 +676,7 @@ export default function App() {
         />
         <div className="lines" />
         <div className="frame" />
+        <div className="stamp">Vivarium / DD-01 / 33.3 RPM</div>
 
         <div className="title">
           <Flap text={cur ? `${String(idx + 1).padStart(2, "0")}/${String(queue.length).padStart(2, "0")}` : "--/--"} />
@@ -600,7 +710,7 @@ export default function App() {
 
         <nav className="nav">
           <button className="btn" onClick={loadFolder}>Load folder</button>
-          <button className="btn" onClick={() => setTray((t) => !t)}>Queue</button>
+          <button className={"btn" + (tray ? " active-dot" : "")} onClick={() => setTray((t) => !t)}>Queue</button>
           <button className="btn" onClick={() => setView("library")}>Library</button>
         </nav>
 
@@ -622,23 +732,22 @@ export default function App() {
           <button className="btn" onClick={next}>Next</button>
         </div>
 
-        <aside className={"tray" + (tray ? " open" : "")}>
-          <h2>Queue</h2>
-          <ol>
-            {queue.map((t, i) => (
-              <li key={t.id} className={i === idx ? "on" : ""}>
-                <button className="row" onClick={() => jump(i)}>
-                  <span className="n">{String(i + 1).padStart(2, "0")}</span>
-                  <span className="t">{info(t).title}</span>
-                </button>
-                <button className="x" aria-label="Move up" onClick={() => move(i, -1)}>↑</button>
-                <button className="x" aria-label="Move down" onClick={() => move(i, 1)}>↓</button>
-                {i !== idx && <button className="x" onClick={() => removeAt(i)}>Remove</button>}
-              </li>
-            ))}
-          </ol>
-          {!queue.length && <p className="empty">Nothing queued.</p>}
-        </aside>
+        <QueueBin
+          open={tray}
+          queue={queue}
+          idx={idx}
+          arts={arts}
+          repeat={repeat}
+          liveFrac={liveFrac}
+          info={(t) => info(t as Track)}
+          fmt={fmt}
+          onJump={jump}
+          onRemove={removeAt}
+          onReorder={reorder}
+          onShuffle={shuffleUpcoming}
+          onCycleRepeat={cycleRepeat}
+          onClear={clearUpcoming}
+        />
       </div>
 
       <div className={"pane library" + (view === "library" ? " in" : "")}>
@@ -650,6 +759,7 @@ export default function App() {
         <div className="rack" onWheel={(e) => (e.currentTarget.scrollLeft += e.deltaY + e.deltaX)}>
           {albums.map((a) => {
             const img = arts[a.tracks[0].key];
+            const albumDur = a.tracks.reduce((sum, t) => sum + (t.duration || 0), 0);
             return (
               <div className="sleeve" key={a.name}>
                 <button className={"cover" + (img ? "" : " blank")} onClick={() => startAlbum(a.tracks)}>
@@ -657,8 +767,11 @@ export default function App() {
                 </button>
                 <div className="cap">
                   <b>{a.name}</b>
-                  <i>{a.tracks.length} tracks</i>
-                  <button className="link" onClick={() => addAlbum(a.tracks)}>Add to queue</button>
+                  <i>{a.tracks.length} tracks{albumDur ? ` · ${fmt(albumDur)}` : ""}</i>
+                  <div className="cap-acts">
+                    <button className="link" onClick={() => playAlbumNext(a.tracks)}>Play next</button>
+                    <button className="link" onClick={() => addAlbum(a.tracks)}>Queue</button>
+                  </div>
                 </div>
               </div>
             );
