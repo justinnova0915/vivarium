@@ -3,7 +3,7 @@ import type { ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { registerImage } from "./Inspect";
-import type { InspectOrigin } from "./Inspect";
+import type { InspectOrigin, InspectPhase } from "./Inspect";
 import "./queue.css";
 
 export type QueueTrack = {
@@ -31,6 +31,7 @@ export type DiscLaunch = {
   y: number;
   size: number;
   slotTopY: number;
+  slotRightX?: number;
 };
 
 export type DropTarget = {
@@ -62,6 +63,24 @@ type SleeveAnim = {
   discPeek: number;
 };
 
+type ProxyFlight = {
+  mode: "enter" | "exit";
+  id: string;
+  startMs: number;
+  durationMs: number;
+  startRotX: number;
+};
+
+type OccluderBox = {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  h: number;
+  d: number;
+  rotX: number;
+};
+
 type SleeveAnimMap = Map<string, SleeveAnim>;
 type ExtractState = { id: string; elapsed: number; fired: boolean };
 type IdSet = Set<string>;
@@ -80,6 +99,7 @@ type Props = {
   activeOnPlatterId?: string | null;
   flyingId?: string | null;
   inspectedId?: string | null;
+  inspectPhase?: InspectPhase;
   hideInspected?: boolean;
   quietHideId?: string | null;
   paused?: boolean;
@@ -105,7 +125,7 @@ const W = 256;
 const H = 256;
 const HIT_CROSS_PAD = 24;
 
-// Hollow two-card jacket dimensions (open top in tray, open right edge in rail)
+// Hollow two-card jacket dimensions (open right +X in both vertical crate and horizontal rail)
 const CARD_T = 1.0;
 const CAVITY = 2.0;
 const WALL_W = 2.0;
@@ -113,6 +133,7 @@ const THICK_V = CARD_T * 2 + CAVITY; // 4
 const THICK_H = CARD_T * 2 + CAVITY; // 4
 const DISC_THICK = 1.2;
 const DISC_R = W * 0.45;
+const DISC_BASE_X = -2;
 
 const DEG = Math.PI / 180;
 const REST_RX = 70 * DEG; // leaning back 20° from upright so the front cover tips toward the viewer
@@ -128,6 +149,10 @@ const H_MAX_HALF_ANGLE = 8 * DEG;
 const WHEEL_STEP = 45;
 const MAX_FLY_FRAME = 4;
 
+// Synced with Inspect.tsx flight durations so the shadow proxy follows the flying jacket
+const INSPECT_ENTER_MS = 380;
+const INSPECT_EXIT_MS = 320;
+
 // Vertical leaning crate dimensions (floor meets the bottom edge of a 70° sleeve)
 const BACK_CLEAR = 18;
 const RAIL_H = 3;
@@ -138,7 +163,7 @@ const BOOKEND_GAP = 4;
 const BOOKEND_H_V = FLOOR_Z_V - RAIL_H - 14;
 const REST_DEPTH_Y = H * Math.cos(REST_RX) + (THICK_V / 2) * Math.sin(REST_RX);
 
-// Horizontal shallow face-up display tray dimensions
+// Horizontal shallow face-up display tray dimensions (disc peeks out right +X above neighbors)
 const FLAT_BIN_DEPTH = 32;
 const FLAT_REST_Z = -FLAT_BIN_DEPTH + RAIL_H + THICK_H / 2;
 const FLAT_HOVER_Z = -10;
@@ -148,14 +173,19 @@ const FLAT_DISC_PEEK = 46;
 const Z_PLANE = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 const TMP_PT = new THREE.Vector3();
 const TMP_SLOT = new THREE.Vector3();
+const TMP_SLOT_R = new THREE.Vector3();
 const TMP_DISC = new THREE.Vector3();
 const TMP_EDGE = new THREE.Vector3();
 const TMP_ORIGIN_C = new THREE.Vector3();
 const TMP_ORIGIN_E = new THREE.Vector3();
+const TMP_UNPROJ = new THREE.Vector3();
+const TMP_DIR = new THREE.Vector3();
+const TMP_NDC = new THREE.Vector2();
 const NO_RAYCAST = () => null;
 
-// Minimum vertical separation between sleeve i-1 (prevRot) and sleeve i (currRot).
-// Keeps parallel leaning sleeves tightly shingled while preventing clipping or occlusion when lifted flat.
+const easeOutQuart = (t: number) => 1 - Math.pow(1 - t, 4);
+const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
 const minSepV = (prevRot: number, currRot: number) => {
   const halfT = THICK_V / 2;
   let req = STEP_V;
@@ -209,6 +239,19 @@ const horizontalContentSpan = (count: number) =>
 const prefersReducedMotion = () =>
   typeof window !== "undefined" &&
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function isOverInspectChrome(x: number, y: number) {
+  const selectors = [".insp-close", ".insp-bar"];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function makeGrooveTex() {
   const c = document.createElement("canvas");
@@ -363,7 +406,7 @@ function drawCoverFace(
     return;
   }
 
-  // Horizontal rail: stays face-up with title on cover; flip/remove icons removed.
+  // Horizontal rail: stays face-up with title on cover.
   const grad = g.createLinearGradient(0, H - 84, 0, H);
   grad.addColorStop(0, "rgba(23,23,22,0)");
   grad.addColorStop(0.5, "rgba(23,23,22,0.62)");
@@ -465,7 +508,7 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
     const light = lightRef.current;
     if (light) {
       if (isH) {
-        light.position.set(cam.position.x - 180, 260, 520);
+        light.position.set(cam.position.x - 160, 220, 560);
         light.target.position.set(cam.position.x, 0, 0);
       } else {
         light.position.set(-260, cam.position.y + 100, 680);
@@ -474,8 +517,8 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
       light.target.updateMatrixWorld();
 
       const sCam = light.shadow.camera;
-      const wantLeft = isH ? -worldW * 0.65 : -350;
-      const wantRight = isH ? worldW * 0.65 : 350;
+      const wantLeft = isH ? -worldW * 0.65 : -380;
+      const wantRight = isH ? worldW * 0.65 : 380;
       const wantTop = isH ? 360 : 800;
       const wantBottom = isH ? -360 : -800;
       if (
@@ -496,13 +539,13 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
   return (
     <directionalLight
       ref={lightRef}
-      position={isH ? [-180, 260, 520] : [-260, 100, 680]}
+      position={isH ? [-160, 220, 560] : [-260, 100, 680]}
       intensity={2.05}
       castShadow
       shadow-mapSize={[1024, 1024]}
       shadow-radius={3}
-      shadow-camera-left={isH ? -1600 : -350}
-      shadow-camera-right={isH ? 1600 : 350}
+      shadow-camera-left={isH ? -1600 : -380}
+      shadow-camera-right={isH ? 1600 : 380}
       shadow-camera-top={isH ? 360 : 800}
       shadow-camera-bottom={isH ? -360 : -800}
       shadow-camera-near={50}
@@ -811,9 +854,10 @@ function HoverCatch(p: {
           return;
         }
         if (!e.ray.intersectPlane(Z_PLANE, TMP_PT)) return;
-        const inX = Math.abs(TMP_PT.x) <= (W + HIT_CROSS_PAD) / 2;
+        const inLeft = TMP_PT.x >= -(W + HIT_CROSS_PAD) / 2;
+        const inRight = TMP_PT.x <= (W + HIT_CROSS_PAD) / 2 + FLAT_DISC_PEEK;
         const inY = TMP_PT.y <= stackTopY && TMP_PT.y >= stackBottomY;
-        if (!inX || !inY) p.onClear();
+        if (!inLeft || !inRight || !inY) p.onClear();
       }}
     >
       <planeGeometry args={[24000, 12000]} />
@@ -938,10 +982,12 @@ function Sleeve3D(p: {
         onClick={handleClick}
       >
         <group position={[W / 2, 0, 0]}>
-          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[-2, 0, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
+          {/* Disc housed inside the hollow cavity, sliding out the open +X right edge */}
+          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[DISC_BASE_X, 0, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
             <cylinderGeometry args={[DISC_R, DISC_R, DISC_THICK, 64]} />
             <meshStandardMaterial map={grooveTex} roughness={0.45} />
           </mesh>
+          {/* Front card */}
           <mesh position={[0, 0, (CAVITY + CARD_T) / 2]} castShadow receiveShadow>
             <boxGeometry args={[W, H, CARD_T]} />
             <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
@@ -951,6 +997,7 @@ function Sleeve3D(p: {
             <meshStandardMaterial attach="material-4" map={coverTex} roughness={0.82} />
             <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.95} />
           </mesh>
+          {/* Back card */}
           <mesh position={[0, 0, -(CAVITY + CARD_T) / 2]} castShadow receiveShadow>
             <boxGeometry args={[W, H, CARD_T]} />
             <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
@@ -960,6 +1007,7 @@ function Sleeve3D(p: {
             <meshStandardMaterial attach="material-4" color={innerColor} roughness={0.95} />
             <meshStandardMaterial attach="material-5" color={backColor} roughness={0.88} />
           </mesh>
+          {/* Glued top, bottom, and left edges (+X stays open) */}
           <mesh position={[0, H / 2 - WALL_W / 2, 0]} raycast={NO_RAYCAST}>
             <boxGeometry args={[W, WALL_W, CAVITY]} />
             <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
@@ -1000,7 +1048,7 @@ function Sleeve3D(p: {
     );
   }
 
-  // Vertical leaning crate mode (two thin cards glued on left/right/bottom, open top +Y)
+  // Vertical leaning crate mode (two thin cards glued on top/bottom/left, open right +X)
   const hitTop = i === 0 ? 10 : 4;
   const hitBottom = 20;
   const hitH = hitTop + hitBottom;
@@ -1025,7 +1073,8 @@ function Sleeve3D(p: {
         onClick={handleClick}
       >
         <group position={[0, -H / 2, 0]}>
-          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[0, H / 2 - DISC_R - 6, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
+          {/* Disc housed inside the hollow cavity, sliding out the open +X right edge */}
+          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[DISC_BASE_X, 0, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
             <cylinderGeometry args={[DISC_R, DISC_R, DISC_THICK, 64]} />
             <meshStandardMaterial map={grooveTex} roughness={0.45} />
           </mesh>
@@ -1047,22 +1096,28 @@ function Sleeve3D(p: {
             <meshStandardMaterial attach="material-4" color={innerColor} roughness={0.95} />
             <meshStandardMaterial attach="material-5" color={backColor} roughness={0.88} />
           </mesh>
-          <mesh position={[-W / 2 + WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[WALL_W, H, CAVITY]} />
-            <meshStandardMaterial color={edgeColor} roughness={0.9} />
-          </mesh>
-          <mesh position={[W / 2 - WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[WALL_W, H, CAVITY]} />
-            <meshStandardMaterial color={edgeColor} roughness={0.9} />
+          {/* Glued top, bottom, and left edges (+X stays open) */}
+          <mesh position={[0, H / 2 - WALL_W / 2, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[W, WALL_W, CAVITY]} />
+            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
           </mesh>
           <mesh position={[0, -H / 2 + WALL_W / 2, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[W - WALL_W * 2, WALL_W, CAVITY]} />
-            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
+            <boxGeometry args={[W, WALL_W, CAVITY]} />
+            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
             <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
             <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.95} />
             <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
             <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
             <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
+          </mesh>
+          <mesh position={[-W / 2 + WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[WALL_W, H - WALL_W * 2, CAVITY]} />
+            <meshStandardMaterial color={edgeColor} roughness={0.9} />
           </mesh>
 
           {isNow && (
@@ -1090,6 +1145,7 @@ function CrateScene(p: {
   isH: boolean;
   hoverIdx: number | null;
   inspectedId: string | null;
+  inspectPhase: InspectPhase;
   hideInspected: boolean;
   quietHideId: string | null;
   paused: boolean;
@@ -1098,6 +1154,8 @@ function CrateScene(p: {
   hiddenSleeveIds?: string[];
   pendingDrop?: PendingDrop | null;
   scrollRef: React.MutableRefObject<number>;
+  wellRef: React.RefObject<HTMLDivElement | null>;
+  lastPointerRef: React.MutableRefObject<{ x: number; y: number } | null>;
   arts: Record<string, string>;
   liveFrac: number;
   ignorePointer: React.MutableRefObject<boolean>;
@@ -1106,8 +1164,7 @@ function CrateScene(p: {
   originGetterRef?: React.MutableRefObject<OriginGetter | null>;
   grooveTex: THREE.Texture;
   fmt: (s: number) => string;
-  onHover: (i: number) => void;
-  onClearHover: () => void;
+  onSetHover: (i: number | null) => void;
   onInspectSleeve: (i: number, origin?: InspectOrigin) => void;
   onLaunch?: (i: number, origin: DiscLaunch) => void;
   onDropTargets?: (seq: number, targets: DropTarget[]) => void;
@@ -1117,6 +1174,7 @@ function CrateScene(p: {
     isH,
     hoverIdx,
     inspectedId,
+    inspectPhase,
     hideInspected,
     quietHideId,
     paused,
@@ -1125,6 +1183,9 @@ function CrateScene(p: {
     hiddenSleeveIds,
     pendingDrop,
     scrollRef,
+    wellRef,
+    lastPointerRef,
+    ignorePointer,
     extractRef,
     inspectedIdRef,
     originGetterRef,
@@ -1134,17 +1195,23 @@ function CrateScene(p: {
   const hitGroupRefs = useRef<(THREE.Group | null)[]>([]);
   const discRefs = useRef<(THREE.Mesh | null)[]>([]);
   const bookendRef = useRef<THREE.Group | null>(null);
+  const shadowProxyRef = useRef<THREE.Mesh | null>(null);
   const animMap = useRef<SleeveAnimMap>(new Map());
   const prevHiddenRef = useRef<IdSet>(new Set());
+  const prevInspectedIdRef = useRef<string | null>(inspectedId);
+  const prevPhaseRef = useRef<InspectPhase>(inspectPhase);
+  const exitKeepOpenRef = useRef(false);
+  const proxyFlightRef = useRef<ProxyFlight | null>(null);
+  const raycasterRef = useRef(new THREE.Raycaster());
   const handledDropSeqRef = useRef(0);
   const itemsRef = useRef(items);
   const onLaunchRef = useRef(p.onLaunch);
   const onDropTargetsRef = useRef(p.onDropTargets);
-  const onClearHoverRef = useRef(p.onClearHover);
+  const onSetHoverRef = useRef(p.onSetHover);
   itemsRef.current = items;
   onLaunchRef.current = p.onLaunch;
   onDropTargetsRef.current = p.onDropTargets;
-  onClearHoverRef.current = p.onClearHover;
+  onSetHoverRef.current = p.onSetHover;
 
   const hiddenSet = useMemo(() => new Set(hiddenSleeveIds ?? []), [hiddenSleeveIds]);
 
@@ -1170,10 +1237,211 @@ function CrateScene(p: {
     const y = rect.top + (-TMP_ORIGIN_C.y * 0.5 + 0.5) * rect.height;
     const edgeX = rect.left + (TMP_ORIGIN_E.x * 0.5 + 0.5) * rect.width;
     const sizePx = Math.max(40, Math.abs(edgeX - x) * 2);
-    const rotX = isH ? 0 : (animMap.current.get(item.id)?.rotX ?? REST_RX);
+    const anim = animMap.current.get(item.id);
+    const rotX = isH ? 0 : (anim?.rotX ?? REST_RX);
 
-    return { x, y, size: sizePx, rotX };
+    // Send crate camera metrics + live occluder boxes so Inspect matches depth & clips behind the stopper
+    const unitPx = isH ? size.height / H_WORLD_H : 1;
+    const worldW = isH ? size.width / unitPx : size.width;
+    const camDistPx = isH
+      ? horizontalDist(worldW, H_WORLD_H) * unitPx
+      : size.height / 2 / Math.tan((FOV * DEG) / 2);
+
+    const occluders: OccluderBox[] = [];
+    let slotX = 0;
+    let slotY = 0;
+    let slotZ = 0;
+
+    if (isH) {
+      const baseX = -worldW / 2 + LEFT_PAD_H + i * STEP_H_FLAT;
+      slotX = (anim?.pos ?? baseX) + W / 2 - camera.position.x;
+      slotY = -camera.position.y;
+      slotZ = anim?.tz ?? FLAT_REST_Z;
+      const bk = bookendRef.current;
+      if (bk && itemsRef.current.length > 0) {
+        occluders.push({
+          x: bk.position.x - camera.position.x,
+          y: bk.position.y - camera.position.y,
+          z: bk.position.z,
+          w: BOOKEND_THICK,
+          h: H + 8,
+          d: FLAT_BOOKEND_H,
+          rotX: 0,
+        });
+      }
+    } else {
+      const baseY = size.height / 2 - TOP_PAD - i * STEP_V;
+      const posY = anim?.pos ?? baseY;
+      const tz = anim?.tz ?? 0;
+      slotX = -camera.position.x;
+      slotY = posY - (H / 2) * Math.cos(rotX) - camera.position.y;
+      slotZ = tz - (H / 2) * Math.sin(rotX);
+
+      // Visible sleeves sitting in front of sleeve i (larger index => lower Y => closer to viewer)
+      const lastOccIdx = Math.min(itemsRef.current.length - 1, i + 6);
+      for (let j = i + 1; j <= lastOccIdx; j++) {
+        const gj = groupRefs.current[j];
+        const sj = animMap.current.get(itemsRef.current[j].id);
+        if (!gj || !gj.visible || !sj) continue;
+        occluders.push({
+          x: -camera.position.x,
+          y: sj.pos - (H / 2) * Math.cos(sj.rotX) - camera.position.y,
+          z: sj.tz - (H / 2) * Math.sin(sj.rotX),
+          w: W,
+          h: H,
+          d: THICK_V,
+          rotX: sj.rotX,
+        });
+      }
+
+      // Stopper (bookend) standing directly in front of the last sleeve
+      const bk = bookendRef.current;
+      if (bk && itemsRef.current.length > 0) {
+        occluders.push({
+          x: bk.position.x - camera.position.x,
+          y: bk.position.y - camera.position.y,
+          z: bk.position.z,
+          w: W + 4,
+          h: BOOKEND_THICK,
+          d: BOOKEND_H_V,
+          rotX: 0,
+        });
+      }
+    }
+
+    const origin = {
+      x,
+      y,
+      size: sizePx,
+      rotX,
+      vpX: rect.left + rect.width / 2,
+      vpY: rect.top + rect.height / 2,
+      camDistPx,
+      unitPx,
+      slotX,
+      slotY,
+      slotZ,
+      slotW: W,
+      occluders,
+    };
+    return origin;
+  }, [gl, camera, isH, size.width, size.height]);
+
+  const pickSleeveAtClient = useCallback((clientX: number, clientY: number, includeHiddenId?: string | null): number | null => {
+    const rect = gl.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+
+    TMP_NDC.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+    camera.updateMatrixWorld();
+    raycasterRef.current.setFromCamera(TMP_NDC, camera);
+
+    const targets: { i: number; obj: THREE.Object3D }[] = [];
+    for (let i = 0; i < itemsRef.current.length; i++) {
+      const g = groupRefs.current[i];
+      const item = itemsRef.current[i];
+      if (!isH) {
+        const h = hitGroupRefs.current[i];
+        if (h) targets.push({ i, obj: h });
+      }
+      if (g && (g.visible || (includeHiddenId && item?.id === includeHiddenId))) {
+        targets.push({ i, obj: g });
+      }
+    }
+    if (!targets.length) return null;
+
+    let bestI: number | null = null;
+    let bestDist = Infinity;
+    for (const t of targets) {
+      const wasVisible = t.obj.visible;
+      if (!wasVisible) t.obj.visible = true;
+      try {
+        t.obj.updateWorldMatrix(true, true);
+        const hits = raycasterRef.current.intersectObject(t.obj, true);
+        if (hits.length && hits[0].distance < bestDist) {
+          bestDist = hits[0].distance;
+          bestI = t.i;
+        }
+      } finally {
+        if (!wasVisible) t.obj.visible = false;
+      }
+    }
+    return bestI;
   }, [gl, camera, isH]);
+
+  const isPointerOverSlot = useCallback((id: string): boolean => {
+    const pt = lastPointerRef.current;
+    const well = wellRef.current;
+    if (!pt || !well) return false;
+    if (isOverInspectChrome(pt.x, pt.y)) return false;
+    const elAtPt = document.elementFromPoint(pt.x, pt.y);
+    if (!elAtPt || !well.contains(elAtPt)) return false;
+    const i = itemsRef.current.findIndex((x) => x.id === id);
+    if (i < 0) return false;
+    return pickSleeveAtClient(pt.x, pt.y, id) === i;
+  }, [lastPointerRef, wellRef, pickSleeveAtClient]);
+
+  // Trigger shadow proxy flight and decide whether to collapse immediately on exit based on live hover
+  useEffect(() => {
+    const prevPhase = prevPhaseRef.current;
+    prevPhaseRef.current = inspectPhase;
+
+    if (inspectPhase === "enter" && prevPhase !== "enter" && inspectedId) {
+      exitKeepOpenRef.current = true;
+      proxyFlightRef.current = {
+        mode: "enter",
+        id: inspectedId,
+        startMs: performance.now(),
+        durationMs: INSPECT_ENTER_MS,
+        startRotX: isH ? 0 : (animMap.current.get(inspectedId)?.rotX ?? 0),
+      };
+    } else if (inspectPhase === "exit" && prevPhase !== "exit" && inspectedId) {
+      const keepOpen = isPointerOverSlot(inspectedId);
+      exitKeepOpenRef.current = keepOpen;
+      if (!keepOpen) {
+        ignorePointer.current = false;
+        onSetHoverRef.current(null);
+      }
+      proxyFlightRef.current = {
+        mode: "exit",
+        id: inspectedId,
+        startMs: performance.now(),
+        durationMs: INSPECT_EXIT_MS,
+        startRotX: isH ? 0 : (animMap.current.get(inspectedId)?.rotX ?? 0),
+      };
+    } else if (inspectPhase === "idle" || inspectPhase === "closed") {
+      proxyFlightRef.current = null;
+      if (shadowProxyRef.current) shadowProxyRef.current.visible = false;
+      if (inspectPhase === "closed") exitKeepOpenRef.current = false;
+    }
+  }, [inspectPhase, inspectedId, isH, isPointerOverSlot, ignorePointer]);
+
+  // Reconcile hover right when Inspect closes unless the live cursor is directly over a sleeve
+  useEffect(() => {
+    const prev = prevInspectedIdRef.current;
+    prevInspectedIdRef.current = inspectedId;
+    if (!prev || inspectedId) return;
+
+    ignorePointer.current = false;
+    const pt = lastPointerRef.current;
+    const well = wellRef.current;
+    if (!pt || !well) {
+      onSetHoverRef.current(null);
+      return;
+    }
+    const elAtPt = document.elementFromPoint(pt.x, pt.y);
+    if (!elAtPt || !well.contains(elAtPt)) {
+      onSetHoverRef.current(null);
+      return;
+    }
+    const raf = requestAnimationFrame(() => {
+      onSetHoverRef.current(pickSleeveAtClient(pt.x, pt.y));
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [inspectedId, wellRef, lastPointerRef, ignorePointer, pickSleeveAtClient]);
 
   useEffect(() => {
     if (!originGetterRef) return;
@@ -1194,6 +1462,7 @@ function CrateScene(p: {
     items,
     hoverIdx,
     inspectedId,
+    inspectPhase,
     hideInspected,
     quietHideId,
     paused,
@@ -1209,7 +1478,7 @@ function CrateScene(p: {
     if (handledDropSeqRef.current === pendingDrop.seq) return;
     handledDropSeqRef.current = pendingDrop.seq;
 
-    onClearHoverRef.current();
+    onSetHoverRef.current(null);
 
     const unitPx = size.height / H_WORLD_H;
     const worldW = size.width / unitPx;
@@ -1272,8 +1541,53 @@ function CrateScene(p: {
       }
     }
 
+    const updateShadowProxy = (slotX: number, slotY: number, slotZ: number, slotRotX: number, showProxy: boolean) => {
+      const proxy = shadowProxyRef.current;
+      const pf = proxyFlightRef.current;
+      if (!proxy) return;
+      if (!showProxy || !pf || prefersReducedMotion()) {
+        proxy.visible = false;
+        return;
+      }
+
+      const rect = gl.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        proxy.visible = false;
+        return;
+      }
+
+      const ndcX = ((window.innerWidth / 2 - rect.left) / rect.width) * 2 - 1;
+      const ndcY = -((window.innerHeight / 2 - rect.top) / rect.height) * 2 + 1;
+      const flyZ = isH ? 38 : 110;
+      TMP_UNPROJ.set(ndcX, ndcY, 0.5).unproject(camera);
+      TMP_DIR.copy(TMP_UNPROJ).sub(camera.position).normalize();
+      const hitDist = Math.abs(TMP_DIR.z) > 1e-4 ? (flyZ - camera.position.z) / TMP_DIR.z : 0;
+      const centerX = camera.position.x + TMP_DIR.x * hitDist;
+      const centerY = camera.position.y + TMP_DIR.y * hitDist;
+
+      const t = Math.max(0, Math.min(1, (performance.now() - pf.startMs) / pf.durationMs));
+      const e = pf.mode === "enter" ? easeOutQuart(t) : easeInOutCubic(t);
+      const fromX = pf.mode === "enter" ? slotX : centerX;
+      const fromY = pf.mode === "enter" ? slotY : centerY;
+      const fromZ = pf.mode === "enter" ? slotZ : flyZ;
+      const toX = pf.mode === "enter" ? centerX : slotX;
+      const toY = pf.mode === "enter" ? centerY : slotY;
+      const toZ = pf.mode === "enter" ? flyZ : slotZ;
+      const fromRx = pf.mode === "enter" ? pf.startRotX : 0;
+      const toRx = pf.mode === "enter" ? 0 : slotRotX;
+
+      proxy.visible = true;
+      proxy.position.set(
+        fromX + (toX - fromX) * e,
+        fromY + (toY - fromY) * e,
+        fromZ + (toZ - fromZ) * e
+      );
+      proxy.rotation.set(fromRx + (toRx - fromRx) * e, 0, 0);
+    };
+
     if (isH) {
       const leftOriginX = -worldW / 2 + LEFT_PAD_H;
+      let proxyDriven = false;
 
       for (let i = 0; i < count; i++) {
         const t = items[i];
@@ -1284,19 +1598,19 @@ function CrateScene(p: {
           map.set(t.id, s);
         }
 
-        // Only trigger drop-in bounce for newly dropped sleeves from Library, never for Inspect returns
         if (prevHidden.has(t.id) && !hiddenSet.has(t.id)) s.tz = FLAT_REST_Z + 16;
 
         const isInspected = inspectedId === t.id;
+        const holdOpenForInspect = isInspected && (inspectPhase !== "exit" || exitKeepOpenRef.current);
         const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected) || quietHideId === t.id;
 
         s.pos += (baseX - s.pos) * k;
-        const targetZ = hoverIdx === i || isInspected ? FLAT_HOVER_Z : FLAT_REST_Z;
+        const targetZ = hoverIdx === i || holdOpenForInspect ? FLAT_HOVER_Z : FLAT_REST_Z;
         s.tz += (targetZ - s.tz) * k;
 
         const clearOfNeighbors = s.tz > FLAT_REST_Z + 8;
-        const targetPeek = (hoverIdx === i || isInspected) && clearOfNeighbors ? FLAT_DISC_PEEK : 0;
-        const peekRate = Math.min(1, dt * (hoverIdx === i || isInspected ? 12 : 20));
+        const targetPeek = hoverIdx === i && !isInspected && clearOfNeighbors ? FLAT_DISC_PEEK : 0;
+        const peekRate = Math.min(1, dt * (hoverIdx === i ? 12 : 20));
         s.discPeek += (targetPeek - s.discPeek) * peekRate;
 
         const grp = groupRefs.current[i];
@@ -1307,23 +1621,32 @@ function CrateScene(p: {
         const dm = discRefs.current[i];
         if (dm) {
           dm.visible = !isSleeveHidden;
-          dm.position.x = -2 + s.discPeek;
+          dm.position.set(DISC_BASE_X + s.discPeek, 0, 0);
+        }
+
+        if (isInspected && isSleeveHidden && proxyFlightRef.current?.id === t.id) {
+          proxyDriven = true;
+          updateShadowProxy(s.pos + W / 2, 0, s.tz, 0, true);
         }
       }
+      if (!proxyDriven) updateShadowProxy(0, 0, 0, 0, false);
 
       prevHiddenRef.current = hiddenSet;
 
       if (bookendRef.current && count > 0) {
         const last = map.get(items[count - 1].id)!;
-        const discRight = last.pos + W / 2 - 2 + last.discPeek + DISC_R;
+        const discRight = last.pos + W / 2 + DISC_BASE_X + last.discPeek + DISC_R;
         const targetRearX = Math.max(last.pos + W + BOOKEND_GAP, discRight + 6);
         bookendRef.current.position.x += (targetRearX + BOOKEND_THICK / 2 - bookendRef.current.position.x) * k;
       }
       return;
     }
 
-    // Vertical leaning crate mode
+    // Vertical leaning crate mode (open right +X; disc peeks right once lifted above z=0)
     const origin = size.height / 2 - TOP_PAD;
+    const dist = size.height / 2 / Math.tan((FOV * DEG) / 2);
+    const maxEdgeX = (size.width / 2) * ((dist - 2) / dist) - 4;
+    const maxPeekCanvas = Math.max(0, maxEdgeX - DISC_R - DISC_BASE_X);
     const ex = extractRef.current;
     const exIdx = ex ? items.findIndex((t) => t.id === ex.id) : -1;
     if (ex && exIdx === -1) extractRef.current = null;
@@ -1332,12 +1655,13 @@ function CrateScene(p: {
       const t = items[i];
       let s = map.get(t.id);
       if (!s) {
-        s = { pos: origin - i * STEP_V, rotX: REST_RX, tz: 0, discPeek: -6 };
+        s = { pos: origin - i * STEP_V, rotX: REST_RX, tz: 0, discPeek: 0 };
         map.set(t.id, s);
       }
 
       const isInspected = inspectedId === t.id;
-      const isActiveTarget = (ex && exIdx === i) || hoverIdx === i || isInspected;
+      const holdOpenForInspect = isInspected && (inspectPhase !== "exit" || exitKeepOpenRef.current);
+      const isActiveTarget = (ex && exIdx === i) || hoverIdx === i || holdOpenForInspect;
       const rate = ex && exIdx === i ? Math.min(1, dt * 20) : k;
       const targetRx = isActiveTarget ? 0 : REST_RX;
       const targetTz = isActiveTarget ? 2 : 0;
@@ -1349,6 +1673,7 @@ function CrateScene(p: {
 
     let prevPos = 0;
     let prevRot = REST_RX;
+    let proxyDriven = false;
 
     for (let i = 0; i < count; i++) {
       const t = items[i];
@@ -1366,15 +1691,18 @@ function CrateScene(p: {
       const isInspected = inspectedId === t.id;
       const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected) || quietHideId === t.id;
       const isDiscHidden = t.id === flyingId || t.id === activeOnPlatterId || isSleeveHidden;
-      const targetPeek = isExtractingThis ? 15 : hoverIdx === i ? 14 : -6;
-      let safePeek = targetPeek;
-      if (i > 0) {
-        const gapFromPrev = prevPos - (prevRot < REST_RX - 0.001 ? H * Math.cos(prevRot) : 0) - s.pos;
-        const maxPeek = prevRot < REST_RX - 0.001 ? gapFromPrev - 2 : 14;
-        if (safePeek > maxPeek) safePeek = Math.max(-6, maxPeek);
-      }
-      const peekRate = isExtractingThis ? Math.min(1, dt * 20) : k;
-      s.discPeek += (safePeek - s.discPeek) * peekRate;
+      const liftedClear = s.rotX < 0.25 && s.tz > 1.0;
+
+      const targetPeek = liftedClear
+        ? isExtractingThis
+          ? Math.min(28, maxPeekCanvas)
+          : hoverIdx === i && !isInspected
+            ? Math.min(FLAT_DISC_PEEK, maxPeekCanvas)
+            : 0
+        : 0;
+      const peekRate = Math.min(1, dt * (isExtractingThis ? 20 : targetPeek > s.discPeek ? 12 : 24));
+      const hardCap = s.rotX > 0.16 ? 14 : maxPeekCanvas;
+      s.discPeek = Math.min(hardCap, s.discPeek + (targetPeek - s.discPeek) * peekRate);
 
       const grp = groupRefs.current[i];
       if (grp) {
@@ -1387,12 +1715,20 @@ function CrateScene(p: {
       const dm = discRefs.current[i];
       if (dm) {
         dm.visible = !isDiscHidden;
-        dm.position.y = H / 2 - DISC_R + s.discPeek;
+        dm.position.set(DISC_BASE_X + s.discPeek, 0, 0);
+      }
+
+      if (isInspected && isSleeveHidden && proxyFlightRef.current?.id === t.id) {
+        proxyDriven = true;
+        const slotCenterY = s.pos - (H / 2) * Math.cos(s.rotX);
+        const slotCenterZ = s.tz - (H / 2) * Math.sin(s.rotX);
+        updateShadowProxy(0, slotCenterY, slotCenterZ, s.rotX, true);
       }
 
       prevPos = nextPos;
       prevRot = s.rotX;
     }
+    if (!proxyDriven) updateShadowProxy(0, 0, 0, 0, false);
 
     if (bookendRef.current && count > 0) {
       const last = map.get(items[count - 1].id)!;
@@ -1416,11 +1752,13 @@ function CrateScene(p: {
         camera.updateMatrixWorld();
 
         grp.getWorldPosition(TMP_SLOT).project(camera);
+        TMP_SLOT_R.set(W / 2, -H / 2, THICK_V / 2).applyMatrix4(grp.matrixWorld).project(camera);
         dm.getWorldPosition(TMP_DISC).project(camera);
         TMP_EDGE.set(DISC_R, 0, 0).applyMatrix4(dm.matrixWorld).project(camera);
 
         const rect = gl.domElement.getBoundingClientRect();
         const slotTopY = rect.top + (-TMP_SLOT.y * 0.5 + 0.5) * rect.height;
+        const slotRightX = rect.left + (TMP_SLOT_R.x * 0.5 + 0.5) * rect.width;
         const cx = rect.left + (TMP_DISC.x * 0.5 + 0.5) * rect.width;
         const cy = rect.top + (-TMP_DISC.y * 0.5 + 0.5) * rect.height;
         const edgeX = rect.left + (TMP_EDGE.x * 0.5 + 0.5) * rect.width;
@@ -1434,6 +1772,7 @@ function CrateScene(p: {
           y: cy,
           size: sizePx,
           slotTopY,
+          slotRightX,
         });
       }
     }
@@ -1442,6 +1781,11 @@ function CrateScene(p: {
   return (
     <>
       <BinCrate count={items.length} isH={isH} bookendRef={bookendRef} />
+      {/* Invisible shadow-casting proxy synced to Inspect enter/exit so real crate shadows never pop */}
+      <mesh ref={shadowProxyRef} visible={false} castShadow raycast={NO_RAYCAST}>
+        <boxGeometry args={[W, H, isH ? THICK_H : THICK_V]} />
+        <meshBasicMaterial colorWrite={false} depthWrite={false} />
+      </mesh>
       {items.map((item, i) => {
         const isSleeveHidden = hiddenSet.has(item.id) || (hideInspected && inspectedId === item.id) || quietHideId === item.id;
         const isDiscHidden = isSleeveHidden || (!isH && (item.id === flyingId || item.id === activeOnPlatterId));
@@ -1465,7 +1809,7 @@ function CrateScene(p: {
             onGroupRef={(el) => { groupRefs.current[i] = el; }}
             onHitRef={(el) => { hitGroupRefs.current[i] = el; }}
             onDiscRef={(el) => { discRefs.current[i] = el; }}
-            onHover={p.onHover}
+            onHover={(idxHover) => p.onSetHover(idxHover)}
             onClick={() => p.onInspectSleeve(i, measureOrigin(i))}
           />
         );
@@ -1489,6 +1833,7 @@ export default function QueueBin(p: Props) {
       ? "Rail empty — queue an album above to stage discs."
       : "Nothing queued.",
     inspectedId = null,
+    inspectPhase = "closed",
     hideInspected = true,
     quietHideId = null,
     paused = false,
@@ -1505,6 +1850,7 @@ export default function QueueBin(p: Props) {
   const extractRef = useRef<ExtractState | null>(null);
   const inspectedIdRef = useRef<string | null>(inspectedId);
   const lastMouse = useRef<{ x: number; y: number } | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const wheelAccum = useRef(0);
   const handledExtractSeq = useRef(0);
   const grooveTex = useMemo(makeGrooveTex, []);
@@ -1514,6 +1860,32 @@ export default function QueueBin(p: Props) {
   const safeHover = hoverIdx !== null && hoverIdx < items.length ? hoverIdx : null;
 
   useEffect(() => () => grooveTex.dispose(), [grooveTex]);
+
+  // Keep live pointer coordinates while open/inspecting so closing Inspect checks real hover cleanly
+  useEffect(() => {
+    if (!open && !inspectedId) return;
+    const onMove = (e: PointerEvent) => {
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+    };
+    const onLeave = () => {
+      lastPointerRef.current = null;
+    };
+    window.addEventListener("pointermove", onMove, { passive: true });
+    document.addEventListener("pointerleave", onLeave);
+    window.addEventListener("blur", onLeave);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerleave", onLeave);
+      window.removeEventListener("blur", onLeave);
+    };
+  }, [open, inspectedId]);
+
+  useEffect(() => {
+    if (!inspectedId) {
+      wheelAccum.current = 0;
+      lastMouse.current = null;
+    }
+  }, [inspectedId]);
 
   // Allow Play action inside Inspect view to trigger the crate-to-platter disc flight
   useEffect(() => {
@@ -1596,6 +1968,7 @@ export default function QueueBin(p: Props) {
   }, [safeHover, items.length, isH]);
 
   const handleWellPointerMove = (e: React.PointerEvent) => {
+    lastPointerRef.current = { x: e.clientX, y: e.clientY };
     if (isH || inspectedIdRef.current) return;
     const prev = lastMouse.current;
     if (!prev) {
@@ -1673,6 +2046,7 @@ export default function QueueBin(p: Props) {
               isH={isH}
               hoverIdx={safeHover}
               inspectedId={inspectedId}
+              inspectPhase={inspectPhase}
               hideInspected={hideInspected}
               quietHideId={quietHideId}
               paused={paused}
@@ -1681,6 +2055,8 @@ export default function QueueBin(p: Props) {
               hiddenSleeveIds={p.hiddenSleeveIds}
               pendingDrop={p.pendingDrop}
               scrollRef={scrollRef}
+              wellRef={wellRef}
+              lastPointerRef={lastPointerRef}
               arts={arts}
               liveFrac={liveFrac}
               ignorePointer={ignorePointer}
@@ -1689,8 +2065,7 @@ export default function QueueBin(p: Props) {
               originGetterRef={p.originGetterRef}
               grooveTex={grooveTex}
               fmt={fmt}
-              onHover={setHoverIdx}
-              onClearHover={() => setHoverIdx(null)}
+              onSetHover={setHoverIdx}
               onInspectSleeve={(i, origin) => p.onInspect?.(i, origin)}
               onLaunch={p.onLaunch}
               onDropTargets={p.onDropTargets}

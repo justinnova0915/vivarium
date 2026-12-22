@@ -205,21 +205,25 @@ function FlyingDisc({
 
     const o0 = transferRef.current.origin;
     const rOrigin = o0.size / 2;
-    const projBottom = (deg: number) => {
+    const rightEdge = o0.slotRightX ?? o0.x + rOrigin;
+    const projLeft = (deg: number) => {
       const rad = (deg * Math.PI) / 180;
       return rOrigin * Math.cos(rad) * (900 / (900 + rOrigin * Math.sin(rad)));
     };
-    const projTop = (deg: number) => {
+    const projRight = (deg: number) => {
       const rad = (deg * Math.PI) / 180;
       return rOrigin * Math.cos(rad) * (900 / (900 - rOrigin * Math.sin(rad)));
     };
+    // Pull out the right (+X) sleeve mouth and tilt around Y if near the right edge of the window
     let pullTilt = 46;
-    let pullEndY = o0.slotTopY - projBottom(pullTilt) - 4;
-    if (pullEndY - projTop(pullTilt) < 14) {
-      pullTilt = 60;
-      pullEndY = Math.max(projTop(pullTilt) + 12, o0.slotTopY - projBottom(pullTilt) - 2);
+    let pullEndX = rightEdge + projLeft(pullTilt) + 4;
+    if (pullEndX + projRight(pullTilt) > window.innerWidth - 14) {
+      pullTilt = 64;
+      const desired = rightEdge + projLeft(pullTilt) + 2;
+      const maxInside = window.innerWidth - projRight(pullTilt) - 10;
+      pullEndX = Math.max(o0.x + 28, Math.min(maxInside, desired));
     }
-    const initClipBottom = Math.max(0, window.innerHeight - o0.slotTopY);
+    const initClipLeft = Math.max(0, rightEdge);
 
     const frame = (now: number) => {
       const tr = transferRef.current;
@@ -237,23 +241,24 @@ function FlyingDisc({
       }
 
       const o = tr.origin;
-      let cx = o.x, cy = o.y, size = o.size, rotX = 0, lift = 0, shadowAlpha = 0;
+      let cx = o.x, cy = o.y, size = o.size, rotY = 0, lift = 0, shadowAlpha = 0;
 
       if (elapsed < PULL_MS) {
         const e = easeOutCubic(Math.min(1, elapsed / PULL_MS));
-        cy = o.y + (pullEndY - o.y) * e;
-        rotX = -pullTilt * e;
-        mask.style.clipPath = `inset(0px 0px ${initClipBottom}px 0px)`;
+        cx = o.x + (pullEndX - o.x) * e;
+        rotY = pullTilt * e;
+        mask.style.clipPath = `inset(0px 0px 0px ${initClipLeft}px)`;
       } else if (elapsed < PULL_MS + ARC_MS) {
         const p = Math.min(1, (elapsed - PULL_MS) / ARC_MS);
         const e = easeInOutCubic(p);
-        const p0x = o.x, p0y = pullEndY, p2x = tr.targetX, p2y = tr.targetY;
-        const cpx = (p0x + p2x) * 0.5, cpy = Math.min(p0y, p2y) - 64;
+        const p0x = pullEndX, p0y = o.y, p2x = tr.targetX, p2y = tr.targetY;
+        const cpx = (p0x + p2x) * 0.5 + 48;
+        const cpy = Math.min(p0y, p2y) - 64;
         const omt = 1 - e;
         cx = omt * omt * p0x + 2 * omt * e * cpx + e * e * p2x;
         cy = omt * omt * p0y + 2 * omt * e * cpy + e * e * p2y;
         size = o.size + (tr.targetSize - o.size) * e;
-        rotX = -pullTilt * (1 - easeOutCubic(Math.min(1, p / 0.65)));
+        rotY = pullTilt * (1 - easeOutCubic(Math.min(1, p / 0.65)));
         lift = Math.sin(p * Math.PI);
         spinRadRef.current += (0.7 + (RPM - 0.7) * e) * dt;
         mask.style.clipPath = "none";
@@ -277,10 +282,10 @@ function FlyingDisc({
       const bHalf = tr.targetSize / 2;
       const sHalf = (tr.targetSize * 1.18) / 2;
 
-      wrap.style.transform = `translate3d(${cx - bHalf}px, ${cy - bHalf}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc})`;
+      wrap.style.transform = `translate3d(${cx - bHalf}px, ${cy - bHalf}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${sc})`;
       disc.style.transform = `rotate(${(spinRadRef.current * 180) / Math.PI}deg)`;
       sh.style.opacity = String(shadowAlpha);
-      sh.style.transform = `translate3d(${cx - sHalf + 3 + 22 * lift}px, ${cy - sHalf + 4 + 30 * lift}px, 0) perspective(900px) rotateX(${rotX}deg) scale(${sc * (0.97 + 0.08 * lift)})`;
+      sh.style.transform = `translate3d(${cx - sHalf + 3 + 22 * lift}px, ${cy - sHalf + 4 + 30 * lift}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${sc * (0.97 + 0.08 * lift)})`;
 
       raf = requestAnimationFrame(frame);
     };
@@ -290,7 +295,8 @@ function FlyingDisc({
   }, [transfer.id]);
 
   const initSc = transfer.origin.size / baseSize;
-  const initClip = `inset(0px 0px ${Math.max(0, window.innerHeight - transfer.origin.slotTopY)}px 0px)`;
+  const initClipLeft = Math.max(0, transfer.origin.slotRightX ?? transfer.origin.x + transfer.origin.size / 2);
+  const initClip = `inset(0px 0px 0px ${initClipLeft}px)`;
 
   return (
     <div className={"fly-layer" + (transfer.phase === "fade" ? " fade" : "")}>
@@ -1231,10 +1237,6 @@ export default function App() {
     () => (inspected?.source === "library" ? albums.find((a) => a.name === inspected.albumName) ?? null : null),
     [inspected, albums]
   );
-  const inspectedReleaseId = useMemo(
-    () => (inspected?.source === "library" && inspectedAlbum ? releaseId(inspectedAlbum) : null),
-    [inspected, inspectedAlbum]
-  );
   const inspectedQueueIdx = useMemo(
     () => (inspected?.source === "queue" ? queue.findIndex((x) => x.id === inspected.id) : -1),
     [inspected, queue]
@@ -1523,8 +1525,8 @@ export default function App() {
           activeOnPlatterId={!sceneHoldNull && curItem ? curItem.id : null}
           flyingId={transfer?.itemId ?? null}
           inspectedId={inspected?.source === "queue" && view === "listen" ? inspected.id : null}
+          inspectPhase={inspectPhase}
           hideInspected={sourceHidden}
-          quietHideId={inspected?.source === "library" && sourceHidden ? inspectedReleaseId : null}
           originGetterRef={trayOriginGetterRef}
           extractReq={extractReq}
           fmt={fmt}
@@ -1566,8 +1568,8 @@ export default function App() {
         activeAlbumName={curItem?.name ?? null}
         inspectedAlbumName={inspected?.source === "library" ? inspected.albumName : null}
         inspectedQueueId={inspected?.source === "queue" && view === "library" ? inspected.id : null}
+        inspectPhase={inspectPhase}
         hideInspected={sourceHidden}
-        quietHideQueueId={inspected?.source === "library" ? inspectedReleaseId : null}
         albumOriginGetterRef={albumOriginGetterRef}
         queueOriginGetterRef={railOriginGetterRef}
         queueLaunch={queueLaunch}

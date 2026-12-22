@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import QueueBin from "./queue";
 import type { DropTarget, OriginGetter, PendingDrop, QueueSleeve, QueueTrack } from "./queue";
 import { registerImage } from "./Inspect";
-import type { InspectOrigin } from "./Inspect";
+import type { InspectOrigin, InspectPhase } from "./Inspect";
 import "./Library.css";
 
 export type LibraryTrack = {
@@ -64,6 +64,7 @@ type Props = {
   activeAlbumName: string | null;
   inspectedAlbumName?: string | null;
   inspectedQueueId?: string | null;
+  inspectPhase?: InspectPhase;
   hideInspected?: boolean;
   quietHideQueueId?: string | null;
   paused?: boolean;
@@ -219,8 +220,8 @@ export default function Library(p: Props) {
     activeAlbumName,
     inspectedAlbumName = null,
     inspectedQueueId = null,
+    inspectPhase = "closed",
     hideInspected = true,
-    quietHideQueueId = null,
     paused = false,
     albumOriginGetterRef,
     queueOriginGetterRef,
@@ -510,8 +511,8 @@ export default function Library(p: Props) {
           repeat={repeat}
           liveFrac={liveFrac}
           inspectedId={inspectedQueueId}
+          inspectPhase={inspectPhase}
           hideInspected={hideInspected}
-          quietHideId={hideInspected ? quietHideQueueId : null}
           originGetterRef={queueOriginGetterRef}
           hiddenSleeveIds={hiddenIds}
           pendingDrop={pendingDrop}

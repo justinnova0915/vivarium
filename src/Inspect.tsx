@@ -12,11 +12,30 @@ export type InspectTrack = {
   duration: number;
 };
 
+export type OccluderBox = {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  h: number;
+  d: number;
+  rotX: number;
+};
+
 export type InspectOrigin = {
   x: number;
   y: number;
   size: number;
   rotX?: number;
+  vpX?: number;
+  vpY?: number;
+  camDistPx?: number;
+  unitPx?: number;
+  slotX?: number;
+  slotY?: number;
+  slotZ?: number;
+  slotW?: number;
+  occluders?: OccluderBox[];
 };
 
 export type InspectItem = {
@@ -50,7 +69,7 @@ type Props = {
   onRemove?: () => void;
 };
 
-// Hollow 3D jacket world geometry
+// Hollow 3D jacket world geometry (right edge +X stays open for the record)
 const J = 280;
 const CARD_T = 1.4;
 const CAVITY = 3.2;
@@ -58,19 +77,25 @@ const WALL = 2.6;
 const DISC_R = 131;
 const DISC_T = 1.6;
 
-// Disc horizontal slide offsets inside the open +X jacket cavity
+// Disc horizontal slide offsets along +X inside the open-right jacket cavity
 const DISC_TUCKED = -4;
-const DISC_REST = 26;
+const DISC_REST = 28;
+const DISC_HOVER_PEEK = 54;
 const DISC_OUT = 196;
-const DISC_MAX = 224;
-const DISC_SNAP_MID = 112;
+const DISC_MAX = 220;
+const DISC_SNAP_MID = 110;
+
+// Camera FOV matches queue.tsx (28°) at resting inspection distance
+const INSPECT_FOV = 28;
+const MAX_OCCLUDERS = 8;
+const OCCLUDER_INDICES = Array.from({ length: MAX_OCCLUDERS }, (_, i) => i);
 
 // Wall-clock flight timing (monotonic, zero Z overshoot, zero twist)
 const ENTER_MS = 380;
 const EXIT_MS = 320;
 const REST_Y = 20;
 const MAX_SCRIM_ALPHA = 0.94;
-const MAX_SHADOW_ALPHA = 0.13;
+const MAX_SHADOW_ALPHA = 0.14;
 const IMG_WAIT_FALLBACK_MS = 70;
 
 // 1024x1024 liner card back-cover metrics
@@ -138,19 +163,152 @@ function cameraMetrics(w: number, h: number, fovDeg: number) {
   const desiredWorldH = J / Math.max(0.28, targetFrac);
   const wantZ = desiredWorldH / (2 * Math.tan((fovDeg * Math.PI) / 360));
   const worldPerPx = desiredWorldH / Math.max(1, h);
-  return { wantZ, worldPerPx };
+  const camDistPx = wantZ / worldPerPx;
+  return { desiredWorldH, wantZ, worldPerPx, camDistPx };
 }
 
-function originToWorld(origin: InspectOrigin | null, w: number, h: number, worldPerPx: number) {
+function blendCamDistPx(fromDist: number, toDist: number, e: number) {
+  const invFrom = 1 / Math.max(100, fromDist);
+  const invTo = 1 / Math.max(100, toDist);
+  const inv = Math.max(1 / 12000, invFrom + (invTo - invFrom) * e);
+  return 1 / inv;
+}
+
+function originToPose(origin: InspectOrigin | null, w: number, h: number, worldPerPx: number, inspectCamDistPx: number) {
   if (!origin) {
-    return { x: 0, y: -64, scale: 0.84, rotX: 0 };
+    return { x: 0, y: -64, z: 0, scale: 0.84, rotX: 0, vpX: w / 2, vpY: h / 2, camDistPx: inspectCamDistPx };
   }
+  const vpX = origin.vpX ?? origin.x;
+  const vpY = origin.vpY ?? origin.y;
+  const hasSlot3D =
+    origin.camDistPx !== undefined &&
+    origin.unitPx !== undefined &&
+    origin.slotX !== undefined &&
+    origin.slotY !== undefined &&
+    origin.slotZ !== undefined &&
+    origin.slotW !== undefined;
+
+  if (hasSlot3D) {
+    const sCrate = origin.unitPx! * worldPerPx;
+    return {
+      x: origin.slotX! * sCrate,
+      y: origin.slotY! * sCrate,
+      z: origin.slotZ! * sCrate,
+      scale: Math.max(0.12, (origin.slotW! * sCrate) / J),
+      rotX: origin.rotX ?? 0,
+      vpX,
+      vpY,
+      camDistPx: origin.camDistPx!,
+    };
+  }
+
   return {
-    x: (origin.x - w / 2) * worldPerPx,
-    y: (h / 2 - origin.y) * worldPerPx,
+    x: (origin.x - vpX) * worldPerPx,
+    y: (vpY - origin.y) * worldPerPx,
+    z: 0,
     scale: Math.max(0.12, (origin.size * worldPerPx) / J),
     rotX: origin.rotX ?? 0,
+    vpX,
+    vpY,
+    camDistPx: inspectCamDistPx,
   };
+}
+
+type CameraRigCache = {
+  ox: number;
+  oy: number;
+  w: number;
+  h: number;
+  z: number;
+  fov: number;
+  offsetOn: boolean;
+};
+
+function applyCameraRig(
+  cam: THREE.PerspectiveCamera,
+  w: number,
+  h: number,
+  desiredWorldH: number,
+  worldPerPx: number,
+  camDistPx: number,
+  vpX: number,
+  vpY: number,
+  cache: React.MutableRefObject<CameraRigCache>
+) {
+  const z = camDistPx * worldPerPx;
+  const fov = (2 * Math.atan((desiredWorldH / 2) / Math.max(10, z)) * 180) / Math.PI;
+  const ox = w / 2 - vpX;
+  const oy = h / 2 - vpY;
+  const nearZero = Math.abs(ox) < 0.05 && Math.abs(oy) < 0.05;
+  const c = cache.current;
+
+  const zChanged = Math.abs(c.z - z) > 0.1;
+  const projChanged =
+    c.w !== w ||
+    c.h !== h ||
+    Math.abs(c.fov - fov) > 0.005 ||
+    c.offsetOn !== !nearZero ||
+    Math.abs(c.ox - ox) > 0.05 ||
+    Math.abs(c.oy - oy) > 0.05;
+
+  if (!zChanged && !projChanged) return;
+
+  if (zChanged) {
+    cam.position.set(0, 0, z);
+    cam.lookAt(0, 0, 0);
+  }
+
+  cam.fov = fov;
+  cam.near = Math.max(10, z - 2000);
+  cam.far = z + 2500;
+
+  if (nearZero) {
+    if (c.offsetOn) cam.clearViewOffset();
+    cam.updateProjectionMatrix();
+    c.ox = 0;
+    c.oy = 0;
+    c.offsetOn = false;
+  } else {
+    cam.setViewOffset(w, h, ox, oy, w, h);
+    c.ox = ox;
+    c.oy = oy;
+    c.offsetOn = true;
+  }
+
+  c.w = w;
+  c.h = h;
+  c.z = z;
+  c.fov = fov;
+}
+
+function syncOccluders(
+  group: THREE.Group | null,
+  meshes: (THREE.Mesh | null)[],
+  origin: InspectOrigin | null | undefined,
+  worldPerPx: number
+) {
+  if (!group) return;
+  const list = origin?.occluders;
+  if (!list || !list.length || origin?.unitPx === undefined) {
+    group.visible = false;
+    return;
+  }
+
+  const sCrate = origin.unitPx * worldPerPx;
+  group.visible = true;
+  for (let i = 0; i < MAX_OCCLUDERS; i++) {
+    const m = meshes[i];
+    if (!m) continue;
+    const o = list[i];
+    if (!o) {
+      m.visible = false;
+      continue;
+    }
+    m.visible = true;
+    m.position.set(o.x * sCrate, o.y * sCrate, o.z * sCrate);
+    m.rotation.set(o.rotX, 0, 0);
+    m.scale.set(o.w * sCrate, o.h * sCrate, o.d * sCrate);
+  }
 }
 
 function computeBandFracs(tracks: InspectTrack[]) {
@@ -168,7 +326,18 @@ function computeBandFracs(tracks: InspectTrack[]) {
 
 type BackHit = { row: number; action: "play" | "next" | "add" } | null;
 
-type Pose = { x: number; y: number; scale: number; rotX: number; rotY: number; slide: number };
+type Pose = {
+  x: number;
+  y: number;
+  z: number;
+  scale: number;
+  rotX: number;
+  rotY: number;
+  slide: number;
+  vpX: number;
+  vpY: number;
+  camDistPx: number;
+};
 
 type FlightState = {
   mode: "waiting" | "enter" | "idle" | "exit" | "finishing";
@@ -185,6 +354,7 @@ type FlightState = {
 type AnimState = {
   posX: number;
   posY: number;
+  posZ: number;
   rotY: number;
   targetRotY: number;
   rotX: number;
@@ -196,21 +366,19 @@ type AnimState = {
   discSpinVel: number;
   hoverX: number;
   hoverY: number;
+  discHovered: boolean;
+  suppressDiscHover: boolean;
   dragging: "none" | "jacket" | "disc";
   isBack: boolean;
-  isDiscOut: boolean;
 };
 
 type ChromeRefs = {
   scrim: React.RefObject<HTMLDivElement | null>;
   top: React.RefObject<HTMLDivElement | null>;
   dock: React.RefObject<HTMLDivElement | null>;
-  stamp: React.RefObject<HTMLDivElement | null>;
 };
 
 type ControlRef = {
-  toggleFlip: () => void;
-  toggleDisc: () => void;
   tuckAndExit: () => void;
 };
 
@@ -252,9 +420,10 @@ function drawFrontCanvas(c: HTMLCanvasElement, img: HTMLImageElement | null, tit
   const g = c.getContext("2d")!;
   drawCroppedArt(g, img, title, TEX);
 
+  // Subtle opening shadow along the right edge matching the +X jacket mouth
   const edgeGrad = g.createLinearGradient(TEX - 14, 0, TEX, 0);
   edgeGrad.addColorStop(0, "rgba(23,23,22,0)");
-  edgeGrad.addColorStop(1, "rgba(23,23,22,0.14)");
+  edgeGrad.addColorStop(1, "rgba(23,23,22,0.16)");
   g.fillStyle = edgeGrad;
   g.fillRect(TEX - 14, 0, 14, TEX);
 
@@ -537,11 +706,19 @@ function hitBackCanvas(cx: number, cy: number, item: InspectItem, scrollY: numbe
 function applyChrome(chrome: ChromeRefs, scrimA: number, uiA: number, dockOffsetY = 0) {
   if (chrome.scrim.current) chrome.scrim.current.style.opacity = String(scrimA * MAX_SCRIM_ALPHA);
   if (chrome.top.current) chrome.top.current.style.opacity = String(uiA);
-  if (chrome.stamp.current) chrome.stamp.current.style.opacity = String(uiA);
   if (chrome.dock.current) {
     chrome.dock.current.style.opacity = String(uiA);
     chrome.dock.current.style.transform = `translate3d(0, ${dockOffsetY.toFixed(2)}px, 0)`;
   }
+}
+
+// Pin light onto moving sleeve and blend direction toward queue.tsx's (-260, +100, 680) crate angle when tilted
+function syncLight(light: THREE.DirectionalLight | null, x: number, y: number, z: number, queueBlend = 0) {
+  if (!light) return;
+  const b = Math.max(0, Math.min(1, queueBlend));
+  light.position.set(x - 55 - 205 * b, y + 75 + 25 * b, z + 680);
+  light.target.position.set(x, y, z);
+  light.target.updateMatrixWorld();
 }
 
 function InspectScene(p: {
@@ -560,7 +737,6 @@ function InspectScene(p: {
   chrome: ChromeRefs;
   controlRef: React.MutableRefObject<ControlRef>;
   onSideChange: (isBack: boolean) => void;
-  onDiscOutChange: (isOut: boolean) => void;
   onCursorChange: (c: string) => void;
   onPlayTrack: (trackIdx: number) => void;
   onPlayTrackNext?: (track: InspectTrack) => void;
@@ -569,12 +745,25 @@ function InspectScene(p: {
   onExitComplete: () => void;
 }) {
   const { item, phase, openSeq, chrome, controlRef, scrollRef, scrollTick } = p;
-  const { camera, size, invalidate } = useThree();
+  const { camera, size, scene, invalidate } = useThree();
   const rootRef = useRef<THREE.Group>(null);
   const jacketRef = useRef<THREE.Group>(null);
   const discGroupRef = useRef<THREE.Group>(null);
   const discSpinRef = useRef<THREE.Group>(null);
+  const occluderGroupRef = useRef<THREE.Group>(null);
+  const occluderMeshRefs = useRef<(THREE.Mesh | null)[]>([]);
+  const lightRef = useRef<THREE.DirectionalLight | null>(null);
+  const shadowPlaneRef = useRef<THREE.Mesh>(null);
   const shadowMatRef = useRef<THREE.ShadowMaterial>(null);
+  const camCacheRef = useRef<CameraRigCache>({
+    ox: 0,
+    oy: 0,
+    w: 0,
+    h: 0,
+    z: 820,
+    fov: INSPECT_FOV,
+    offsetOn: false,
+  });
 
   const pRef = useRef(p);
   pRef.current = p;
@@ -589,6 +778,15 @@ function InspectScene(p: {
   const waitTimerRef = useRef(0);
   const openSeqRef = useRef(0);
   const sourceHiddenRef = useRef(false);
+
+  useEffect(() => {
+    const light = lightRef.current;
+    if (!light) return;
+    scene.add(light.target);
+    return () => {
+      scene.remove(light.target);
+    };
+  }, [scene]);
 
   const setSourceHidden = useCallback((hidden: boolean) => {
     if (sourceHiddenRef.current === hidden) return;
@@ -611,6 +809,7 @@ function InspectScene(p: {
   const animRef = useRef<AnimState>({
     posX: 0,
     posY: REST_Y,
+    posZ: 0,
     rotY: 0,
     targetRotY: 0,
     rotX: 0,
@@ -622,9 +821,10 @@ function InspectScene(p: {
     discSpinVel: 0,
     hoverX: 0,
     hoverY: 0,
+    discHovered: false,
+    suppressDiscHover: false,
     dragging: "none",
     isBack: false,
-    isDiscOut: false,
   });
 
   const dragMeta = useRef<{
@@ -726,7 +926,6 @@ function InspectScene(p: {
       if (ok) {
         registerImage(url, el);
         setImg(el);
-        // Immediately paint the decoded art before starting entrance flight
         drawFrontCanvas(frontCanvas, el, pRef.current.item.title);
         frontTex.needsUpdate = true;
         drawLabelCanvas(labelCanvas, el, pRef.current.item.title, pRef.current.item.artist);
@@ -773,7 +972,7 @@ function InspectScene(p: {
     invalidate();
   }, [backCanvas, backTex, item, hoverBack, p.hasNext, p.hasAdd, scrollTick, scrollRef, invalidate]);
 
-  // Arm entrance synchronously BEFORE paint: draw the target cover immediately and snap rootRef to origin
+  // Arm entrance synchronously BEFORE paint: draw target textures and align camera + occluders to origin
   useLayoutEffect(() => {
     if (openSeq === 0 || openSeqRef.current === openSeq) return;
     openSeqRef.current = openSeq;
@@ -784,7 +983,6 @@ function InspectScene(p: {
     const hasArtReady = !curItem.art || Boolean(syncImg);
     const reduced = prefersReducedMotion();
 
-    // Synchronously overwrite all textures so the previous album never flashes for a single frame
     drawFrontCanvas(frontCanvas, syncImg, curItem.title);
     frontTex.needsUpdate = true;
     drawLabelCanvas(labelCanvas, syncImg, curItem.title, curItem.artist);
@@ -802,12 +1000,10 @@ function InspectScene(p: {
     backTex.needsUpdate = true;
 
     const cam = camera as THREE.PerspectiveCamera;
-    const { wantZ, worldPerPx } = cameraMetrics(size.width, size.height, cam.fov);
-    cam.position.set(0, 0, wantZ);
-    cam.lookAt(0, 0, 0);
+    const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
 
     const startOrigin = pRef.current.getOrigin?.() ?? pRef.current.origin;
-    const start = originToWorld(startOrigin, size.width, size.height, worldPerPx);
+    const start = originToPose(startOrigin, size.width, size.height, worldPerPx, camDistPx);
 
     const fl = flightRef.current;
     fl.exitFired = false;
@@ -816,12 +1012,35 @@ function InspectScene(p: {
     fl.enterFrames = 0;
     fl.finishFrames = 0;
     fl.settledAtMs = reduced ? performance.now() : 0;
-    fl.from = { x: start.x, y: start.y, scale: start.scale, rotX: start.rotX, rotY: 0, slide: DISC_TUCKED };
-    fl.to = { x: 0, y: REST_Y, scale: 1, rotX: 0, rotY: 0, slide: DISC_REST };
+    fl.from = {
+      x: start.x,
+      y: start.y,
+      z: start.z,
+      scale: start.scale,
+      rotX: start.rotX,
+      rotY: 0,
+      slide: DISC_TUCKED,
+      vpX: start.vpX,
+      vpY: start.vpY,
+      camDistPx: start.camDistPx,
+    };
+    fl.to = {
+      x: 0,
+      y: REST_Y,
+      z: 0,
+      scale: 1,
+      rotX: 0,
+      rotY: 0,
+      slide: DISC_REST,
+      vpX: size.width / 2,
+      vpY: size.height / 2,
+      camDistPx,
+    };
 
     const a = animRef.current;
     a.posX = reduced ? 0 : start.x;
     a.posY = reduced ? REST_Y : start.y;
+    a.posZ = reduced ? 0 : start.z;
     a.rotY = 0;
     a.targetRotY = 0;
     a.rotX = reduced ? 0 : start.rotX;
@@ -831,23 +1050,43 @@ function InspectScene(p: {
     a.targetSlide = DISC_REST;
     a.discAngle = 0;
     a.discSpinVel = 0;
+    a.discHovered = false;
+    a.suppressDiscHover = false;
     a.dragging = "none";
     a.isBack = false;
-    a.isDiscOut = false;
+
+    applyCameraRig(
+      cam,
+      size.width,
+      size.height,
+      desiredWorldH,
+      worldPerPx,
+      reduced ? camDistPx : start.camDistPx,
+      reduced ? size.width / 2 : start.vpX,
+      reduced ? size.height / 2 : start.vpY,
+      camCacheRef
+    );
 
     if (rootRef.current) {
-      rootRef.current.position.set(a.posX, a.posY, 0);
+      rootRef.current.position.set(a.posX, a.posY, a.posZ);
       rootRef.current.scale.setScalar(a.scale);
       rootRef.current.visible = reduced || hasArtReady;
     }
     if (jacketRef.current) jacketRef.current.rotation.set(a.rotX, a.rotY, 0);
-    if (discGroupRef.current) discGroupRef.current.position.x = a.slide;
+    if (discGroupRef.current) discGroupRef.current.position.set(a.slide, 0, 0);
     if (discSpinRef.current) discSpinRef.current.rotation.z = 0;
+    if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
+    syncLight(lightRef.current, a.posX, a.posY, a.posZ, reduced ? 0 : Math.min(1, a.rotX / 1.0));
     if (shadowMatRef.current) shadowMatRef.current.opacity = reduced ? MAX_SHADOW_ALPHA : 0;
+
+    if (reduced) {
+      if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
+    } else {
+      syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, startOrigin, worldPerPx);
+    }
 
     setHoverBack(null);
     pRef.current.onSideChange(false);
-    pRef.current.onDiscOutChange(false);
 
     if (reduced) {
       fl.mode = "idle";
@@ -857,7 +1096,6 @@ function InspectScene(p: {
     } else if (hasArtReady) {
       fl.mode = "enter";
       applyChrome(chrome, 0, 0, 10);
-      // Leave source sleeve visible until frame 1 of the 3D sleeve actually paints over it
       setSourceHidden(false);
     } else {
       fl.mode = "waiting";
@@ -902,60 +1140,54 @@ function InspectScene(p: {
     flightRef.current.enterFrames = 0;
     flightRef.current.finishFrames = 0;
     animRef.current.dragging = "none";
+    animRef.current.discHovered = false;
+    animRef.current.suppressDiscHover = false;
+    const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
+    applyCameraRig(
+      camera as THREE.PerspectiveCamera,
+      size.width,
+      size.height,
+      desiredWorldH,
+      worldPerPx,
+      camDistPx,
+      size.width / 2,
+      size.height / 2,
+      camCacheRef
+    );
+    if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
     if (rootRef.current) rootRef.current.visible = false;
     if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
     applyChrome(chrome, 0, 0, 10);
     setSourceHidden(false);
     invalidate();
-  }, [phase, chrome, invalidate, setSourceHidden]);
+  }, [phase, camera, size.width, size.height, chrome, invalidate, setSourceHidden]);
 
-  // Imperative controls exposed to Inspect dock
+  // Imperative exit trigger exposed to Inspect shell
   useEffect(() => {
     controlRef.current = {
-      toggleFlip: () => {
-        const fl = flightRef.current;
-        if (fl.mode === "exit" || fl.mode === "finishing" || !isLiveRef.current) return;
-        if (fl.mode === "enter" || fl.mode === "waiting") {
-          fl.mode = "idle";
-          fl.settledAtMs = performance.now();
-          applyChrome(chrome, 1, 1, 0);
-          if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA;
-          setSourceHidden(true);
-        }
-        const a = animRef.current;
-        const snapped = Math.round(a.targetRotY / Math.PI) * Math.PI;
-        const backNow = Math.cos(snapped) < 0;
-        a.targetRotY = backNow ? snapped - Math.PI : snapped + Math.PI;
-        a.targetRotX = 0;
-      },
-      toggleDisc: () => {
-        const fl = flightRef.current;
-        if (fl.mode === "exit" || fl.mode === "finishing" || !isLiveRef.current) return;
-        if (fl.mode === "enter" || fl.mode === "waiting") {
-          fl.mode = "idle";
-          fl.settledAtMs = performance.now();
-          applyChrome(chrome, 1, 1, 0);
-          if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA;
-          setSourceHidden(true);
-        }
-        const a = animRef.current;
-        if (a.targetSlide > DISC_SNAP_MID) {
-          a.targetSlide = DISC_REST;
-          a.discSpinVel -= 1.4;
-        } else {
-          a.targetSlide = DISC_OUT;
-          a.discSpinVel += 2.0;
-        }
-      },
       tuckAndExit: () => {
         clearTimeout(waitTimerRef.current);
         const fl = flightRef.current;
         const a = animRef.current;
         a.dragging = "none";
+        a.discHovered = false;
 
+        const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
         if (prefersReducedMotion() || fl.mode === "waiting") {
           fl.mode = "idle";
           fl.exitFired = true;
+          applyCameraRig(
+            camera as THREE.PerspectiveCamera,
+            size.width,
+            size.height,
+            desiredWorldH,
+            worldPerPx,
+            camDistPx,
+            size.width / 2,
+            size.height / 2,
+            camCacheRef
+          );
+          if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
           if (rootRef.current) rootRef.current.visible = false;
           if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
           applyChrome(chrome, 0, 0, 10);
@@ -964,12 +1196,12 @@ function InspectScene(p: {
           return;
         }
 
-        const cam = camera as THREE.PerspectiveCamera;
-        const w = size.width;
-        const h = size.height;
-        const { worldPerPx } = cameraMetrics(w, h, cam.fov);
         const liveOrigin = pRef.current.getOrigin?.() ?? pRef.current.origin;
-        const target = originToWorld(liveOrigin, w, h, worldPerPx);
+        const target = originToPose(liveOrigin, size.width, size.height, worldPerPx, camDistPx);
+        const c = camCacheRef.current;
+        const curVpX = size.width / 2 - c.ox;
+        const curVpY = size.height / 2 - c.oy;
+        const curCamDistPx = Math.max(100, c.z / worldPerPx);
 
         fl.mode = "exit";
         fl.startMs = 0;
@@ -979,19 +1211,28 @@ function InspectScene(p: {
         fl.from = {
           x: a.posX,
           y: a.posY,
+          z: a.posZ,
           scale: a.scale,
           rotX: a.rotX,
           rotY: a.rotY,
           slide: a.slide,
+          vpX: curVpX,
+          vpY: curVpY,
+          camDistPx: curCamDistPx,
         };
         fl.to = {
           x: target.x,
           y: target.y,
+          z: target.z,
           scale: target.scale,
           rotX: target.rotX,
           rotY: shortestToFront(a.rotY),
           slide: DISC_TUCKED,
+          vpX: target.vpX,
+          vpY: target.vpY,
+          camDistPx: target.camDistPx,
         };
+        syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, liveOrigin, worldPerPx);
         invalidate();
       },
     };
@@ -1001,11 +1242,7 @@ function InspectScene(p: {
   useEffect(() => {
     if (!isLive) return;
 
-    const worldPerPx = () => {
-      const cam = camera as THREE.PerspectiveCamera;
-      const vH = 2 * cam.position.z * Math.tan((cam.fov * Math.PI) / 360);
-      return vH / Math.max(1, size.height);
-    };
+    const getWorldPerPx = () => cameraMetrics(size.width, size.height, INSPECT_FOV).worldPerPx;
 
     const onMove = (e: PointerEvent) => {
       const a = animRef.current;
@@ -1031,8 +1268,12 @@ function InspectScene(p: {
       } else if (a.dragging === "disc") {
         const totalDx = e.clientX - d.startX;
         const sign = Math.cos(a.rotY) < 0 ? -1 : 1;
-        const nextSlide = Math.max(DISC_TUCKED, Math.min(DISC_MAX, d.startSlide + totalDx * worldPerPx() * sign));
-        a.discSpinVel += (nextSlide - a.targetSlide) * 0.04;
+        const invScale = 1 / Math.max(0.5, a.scale);
+        const nextSlide = Math.max(
+          DISC_TUCKED,
+          Math.min(DISC_MAX, d.startSlide + totalDx * getWorldPerPx() * invScale * sign)
+        );
+        a.discSpinVel += (nextSlide - a.targetSlide) * 0.035;
         a.targetSlide = nextSlide;
       }
     };
@@ -1066,13 +1307,17 @@ function InspectScene(p: {
         a.targetRotX = 0;
       } else if (mode === "disc") {
         if (d.moved <= 6) {
-          a.targetSlide = a.targetSlide > DISC_SNAP_MID ? DISC_REST : DISC_OUT;
-          a.discSpinVel += a.targetSlide > DISC_SNAP_MID ? 1.8 : -1.4;
+          const willPull = a.targetSlide <= DISC_SNAP_MID;
+          a.targetSlide = willPull ? DISC_OUT : DISC_REST;
+          a.discSpinVel += willPull ? 1.8 : -1.4;
+          a.suppressDiscHover = !willPull;
         } else {
-          a.targetSlide = a.targetSlide > DISC_SNAP_MID ? DISC_OUT : DISC_REST;
+          const stayOut = a.targetSlide > DISC_SNAP_MID;
+          a.targetSlide = stayOut ? DISC_OUT : DISC_REST;
+          a.suppressDiscHover = !stayOut;
         }
       }
-      pRef.current.onCursorChange("grab");
+      pRef.current.onCursorChange(mode === "disc" ? "ew-resize" : "grab");
     };
 
     window.addEventListener("pointermove", onMove);
@@ -1083,17 +1328,14 @@ function InspectScene(p: {
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
-  }, [isLive, camera, size.height]);
+  }, [isLive, size.width, size.height]);
 
   useFrame((_, dtRaw) => {
     const cam = camera as THREE.PerspectiveCamera;
-    const { wantZ, worldPerPx } = cameraMetrics(size.width, size.height, cam.fov);
-    if (Math.abs(cam.position.z - wantZ) > 0.5) {
-      cam.position.set(0, 0, wantZ);
-      cam.lookAt(0, 0, 0);
-    }
+    const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
 
     if (!isLiveRef.current) {
+      if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
       if (rootRef.current) rootRef.current.visible = false;
       return;
     }
@@ -1102,20 +1344,63 @@ function InspectScene(p: {
     const dt = Math.min(dtRaw, 0.05);
     const a = animRef.current;
     const fl = flightRef.current;
+    let lightBlend = 0;
 
     if (fl.mode === "waiting") {
+      if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
       if (rootRef.current) rootRef.current.visible = false;
       return;
     }
 
     if (fl.mode === "finishing") {
+      const liveOrigin = pRef.current.getOrigin?.();
+      if (liveOrigin) {
+        const target = originToPose(liveOrigin, size.width, size.height, worldPerPx, camDistPx);
+        a.posX = target.x;
+        a.posY = target.y;
+        a.posZ = target.z;
+        a.scale = target.scale;
+        a.rotX = target.rotX;
+        a.rotY = shortestToFront(a.rotY);
+        applyCameraRig(
+          cam,
+          size.width,
+          size.height,
+          desiredWorldH,
+          worldPerPx,
+          target.camDistPx,
+          target.vpX,
+          target.vpY,
+          camCacheRef
+        );
+        syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, liveOrigin, worldPerPx);
+        if (rootRef.current) {
+          rootRef.current.position.set(a.posX, a.posY, a.posZ);
+          rootRef.current.scale.setScalar(a.scale);
+        }
+        if (jacketRef.current) jacketRef.current.rotation.set(a.rotX, a.rotY, 0);
+        if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
+        syncLight(lightRef.current, a.posX, a.posY, a.posZ, target.rotX > 0.15 ? 1 : 0);
+      }
+
       fl.finishFrames += 1;
       if (fl.finishFrames === 1) {
-        // Reveal underlying Library/Queue sleeve while the 3D jacket stays parked right on top
         setSourceHidden(false);
       } else if (fl.finishFrames >= 3) {
         fl.mode = "idle";
         fl.exitFired = true;
+        applyCameraRig(
+          cam,
+          size.width,
+          size.height,
+          desiredWorldH,
+          worldPerPx,
+          camDistPx,
+          size.width / 2,
+          size.height / 2,
+          camCacheRef
+        );
+        if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
         if (rootRef.current) rootRef.current.visible = false;
         if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
         applyChrome(chrome, 0, 0, 10);
@@ -1125,14 +1410,35 @@ function InspectScene(p: {
     }
 
     if (fl.mode === "enter") {
+      const liveOrigin = pRef.current.getOrigin?.() ?? pRef.current.origin;
       if (!fl.from) {
-        const startOrigin = pRef.current.getOrigin?.() ?? pRef.current.origin;
-        const start = originToWorld(startOrigin, size.width, size.height, worldPerPx);
-        fl.from = { x: start.x, y: start.y, scale: start.scale, rotX: start.rotX, rotY: 0, slide: DISC_TUCKED };
-        fl.to = { x: 0, y: REST_Y, scale: 1, rotX: 0, rotY: 0, slide: DISC_REST };
+        const start = originToPose(liveOrigin, size.width, size.height, worldPerPx, camDistPx);
+        fl.from = {
+          x: start.x,
+          y: start.y,
+          z: start.z,
+          scale: start.scale,
+          rotX: start.rotX,
+          rotY: 0,
+          slide: DISC_TUCKED,
+          vpX: start.vpX,
+          vpY: start.vpY,
+          camDistPx: start.camDistPx,
+        };
+        fl.to = {
+          x: 0,
+          y: REST_Y,
+          z: 0,
+          scale: 1,
+          rotX: 0,
+          rotY: 0,
+          slide: DISC_REST,
+          vpX: size.width / 2,
+          vpY: size.height / 2,
+          camDistPx,
+        };
       }
 
-      // Frame 0 paints the 3D sleeve squarely over the source sleeve before hiding the source or starting motion
       let t = 0;
       if (fl.enterFrames === 0) {
         fl.enterFrames = 1;
@@ -1152,23 +1458,45 @@ function InspectScene(p: {
       const f = fl.from;
       const to = fl.to!;
 
+      const vpX = f.vpX + (to.vpX - f.vpX) * e;
+      const vpY = f.vpY + (to.vpY - f.vpY) * e;
+      const curDistPx = blendCamDistPx(f.camDistPx, to.camDistPx, e);
+      applyCameraRig(cam, size.width, size.height, desiredWorldH, worldPerPx, curDistPx, vpX, vpY, camCacheRef);
+      syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, liveOrigin, worldPerPx);
+
       a.posX = f.x + (to.x - f.x) * e;
       a.posY = f.y + (to.y - f.y) * e;
+      a.posZ = f.z + (to.z - f.z) * e;
       a.scale = f.scale + (to.scale - f.scale) * e;
       a.rotX = f.rotX + (to.rotX - f.rotX) * e;
       a.rotY = 0;
       a.slide = DISC_TUCKED + (DISC_REST - DISC_TUCKED) * discE;
+      lightBlend = f.rotX > 0.15 ? 1 - e : 0;
 
       const scrimA = easeOutCubic(Math.min(1, t / 0.7));
+      const shadowA = easeOutCubic(Math.min(1, t / 0.28));
       const uiA = easeOutCubic(Math.max(0, Math.min(1, (t - 0.35) / 0.55)));
       applyChrome(chrome, scrimA, uiA, (1 - uiA) * 10);
-      if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA * scrimA;
+      if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA * shadowA;
 
       if (t >= 1) {
         fl.mode = "idle";
         fl.settledAtMs = now;
+        applyCameraRig(
+          cam,
+          size.width,
+          size.height,
+          desiredWorldH,
+          worldPerPx,
+          camDistPx,
+          size.width / 2,
+          size.height / 2,
+          camCacheRef
+        );
+        if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
         a.posX = 0;
         a.posY = REST_Y;
+        a.posZ = 0;
         a.scale = 1;
         a.rotX = 0;
         a.rotY = 0;
@@ -1176,6 +1504,7 @@ function InspectScene(p: {
         a.targetRotY = 0;
         a.slide = DISC_REST;
         a.targetSlide = DISC_REST;
+        lightBlend = 0;
         applyChrome(chrome, 1, 1, 0);
         if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA;
         pRef.current.onEnterComplete();
@@ -1188,17 +1517,40 @@ function InspectScene(p: {
       const f = fl.from;
       const to = fl.to;
 
+      // Track live crate slot, camera distance, and stopper/neighbor occluders every frame
+      const liveOrigin = pRef.current.getOrigin?.();
+      if (liveOrigin) {
+        const target = originToPose(liveOrigin, size.width, size.height, worldPerPx, camDistPx);
+        to.x = target.x;
+        to.y = target.y;
+        to.z = target.z;
+        to.scale = target.scale;
+        to.rotX = target.rotX;
+        to.vpX = target.vpX;
+        to.vpY = target.vpY;
+        to.camDistPx = target.camDistPx;
+      }
+      syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, liveOrigin ?? pRef.current.origin, worldPerPx);
+
+      const vpX = f.vpX + (to.vpX - f.vpX) * e;
+      const vpY = f.vpY + (to.vpY - f.vpY) * e;
+      const curDistPx = blendCamDistPx(f.camDistPx, to.camDistPx, e);
+      applyCameraRig(cam, size.width, size.height, desiredWorldH, worldPerPx, curDistPx, vpX, vpY, camCacheRef);
+
       a.posX = f.x + (to.x - f.x) * e;
       a.posY = f.y + (to.y - f.y) * e;
+      a.posZ = f.z + (to.z - f.z) * e;
       a.scale = f.scale + (to.scale - f.scale) * e;
       a.rotX = f.rotX + (to.rotX - f.rotX) * e;
       a.rotY = f.rotY + (to.rotY - f.rotY) * e;
       a.slide = f.slide + (DISC_TUCKED - f.slide) * tuckE;
+      lightBlend = to.rotX > 0.15 ? e : 0;
 
       const scrimA = 1 - easeOutCubic(Math.min(1, t / 0.85));
+      const shadowA = 1 - Math.pow(t, 2.2);
       const uiA = 1 - Math.min(1, t / 0.25);
       applyChrome(chrome, scrimA, uiA, (1 - uiA) * 6);
-      if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA * scrimA;
+      if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA * shadowA;
 
       if (t >= 1 && !fl.exitFired) {
         fl.mode = "finishing";
@@ -1207,21 +1559,44 @@ function InspectScene(p: {
         if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
       }
     } else {
+      applyCameraRig(
+        cam,
+        size.width,
+        size.height,
+        desiredWorldH,
+        worldPerPx,
+        camDistPx,
+        size.width / 2,
+        size.height / 2,
+        camCacheRef
+      );
+      if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
+
       const k = Math.min(1, dt * (a.dragging !== "none" ? 20 : 11));
       const paraRamp = fl.settledAtMs ? Math.min(1, (now - fl.settledAtMs) / 280) : 0;
       const allowParallax = a.dragging === "none" && !a.isBack;
       const paraX = allowParallax ? a.hoverY * 0.032 * paraRamp : 0;
       const paraY = allowParallax ? a.hoverX * 0.038 * paraRamp : 0;
 
+      const showHoverPeek =
+        a.dragging === "none" &&
+        a.discHovered &&
+        !a.suppressDiscHover &&
+        a.targetSlide <= DISC_SNAP_MID;
+      const goalSlide = showHoverPeek ? DISC_HOVER_PEEK : a.targetSlide;
+
       a.rotY += (a.targetRotY + paraY - a.rotY) * k;
       a.rotX += (a.targetRotX + paraX - a.rotX) * k;
-      a.slide += (a.targetSlide - a.slide) * Math.min(1, dt * (a.dragging === "disc" ? 22 : 11));
-      a.posY += (REST_Y - a.posY) * Math.min(1, dt * 11);
-      a.scale += (1 - a.scale) * Math.min(1, dt * 11);
+      a.slide += (goalSlide - a.slide) * Math.min(1, dt * (a.dragging === "disc" ? 24 : 11));
 
+      // Counter-shift horizontally when pulled out right so jacket + vinyl stay centered
       const shift = Math.max(0, (a.slide - DISC_REST) * 0.46);
-      const targetRootX = -shift * Math.cos(a.rotY);
-      a.posX += (targetRootX - a.posX) * Math.min(1, dt * 11);
+      const targetPosX = -shift * Math.cos(a.rotY);
+
+      a.posX += (targetPosX - a.posX) * Math.min(1, dt * 11);
+      a.posY += (REST_Y - a.posY) * Math.min(1, dt * 11);
+      a.posZ += (0 - a.posZ) * Math.min(1, dt * 11);
+      a.scale += (1 - a.scale) * Math.min(1, dt * 11);
 
       a.discSpinVel *= Math.pow(0.08, dt);
       a.discAngle += a.discSpinVel * dt;
@@ -1229,18 +1604,22 @@ function InspectScene(p: {
 
     if (rootRef.current) {
       rootRef.current.visible = true;
-      rootRef.current.position.set(a.posX, a.posY, 0);
+      rootRef.current.position.set(a.posX, a.posY, a.posZ);
       rootRef.current.scale.setScalar(a.scale);
     }
     if (jacketRef.current) {
       jacketRef.current.rotation.set(a.rotX, a.rotY, 0);
     }
     if (discGroupRef.current) {
-      discGroupRef.current.position.x = a.slide;
+      discGroupRef.current.position.set(a.slide, 0, 0);
     }
     if (discSpinRef.current) {
       discSpinRef.current.rotation.z = -a.discAngle;
     }
+    if (shadowPlaneRef.current) {
+      shadowPlaneRef.current.position.z = a.posZ - 165;
+    }
+    syncLight(lightRef.current, a.posX, a.posY, a.posZ, lightBlend);
 
     const backNow = Math.cos(a.rotY) < 0;
     if (backNow !== a.isBack) {
@@ -1248,25 +1627,34 @@ function InspectScene(p: {
       pRef.current.onSideChange(backNow);
       if (!backNow) setHoverBack(null);
     }
-    const outNow = a.slide > DISC_SNAP_MID;
-    if (outNow !== a.isDiscOut) {
-      a.isDiscOut = outNow;
-      pRef.current.onDiscOutChange(outNow);
-    }
   });
 
   const startJacketDrag = (e: ThreeEvent<PointerEvent>, backCandidate: BackHit = null) => {
     const fl = flightRef.current;
     if (fl.mode === "exit" || fl.mode === "finishing" || fl.mode === "waiting" || !isLiveRef.current) return;
     e.stopPropagation();
+    const a = animRef.current;
     if (fl.mode === "enter") {
       fl.mode = "idle";
       fl.settledAtMs = performance.now();
+      const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
+      applyCameraRig(
+        camera as THREE.PerspectiveCamera,
+        size.width,
+        size.height,
+        desiredWorldH,
+        worldPerPx,
+        camDistPx,
+        size.width / 2,
+        size.height / 2,
+        camCacheRef
+      );
+      if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
+      a.posZ = 0;
       applyChrome(chrome, 1, 1, 0);
       if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA;
       setSourceHidden(true);
     }
-    const a = animRef.current;
     a.dragging = "jacket";
     a.targetRotY = a.rotY;
     dragMeta.current = {
@@ -1275,7 +1663,7 @@ function InspectScene(p: {
       lastX: e.clientX,
       lastT: performance.now(),
       startRotY: a.targetRotY,
-      startSlide: a.targetSlide,
+      startSlide: a.slide,
       velX: 0,
       moved: 0,
       backCandidate,
@@ -1287,22 +1675,37 @@ function InspectScene(p: {
     const fl = flightRef.current;
     if (fl.mode === "exit" || fl.mode === "finishing" || fl.mode === "waiting" || !isLiveRef.current) return;
     e.stopPropagation();
+    const a = animRef.current;
     if (fl.mode === "enter") {
       fl.mode = "idle";
       fl.settledAtMs = performance.now();
+      const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
+      applyCameraRig(
+        camera as THREE.PerspectiveCamera,
+        size.width,
+        size.height,
+        desiredWorldH,
+        worldPerPx,
+        camDistPx,
+        size.width / 2,
+        size.height / 2,
+        camCacheRef
+      );
+      if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
+      a.posZ = 0;
       applyChrome(chrome, 1, 1, 0);
       if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA;
       setSourceHidden(true);
     }
-    const a = animRef.current;
     a.dragging = "disc";
+    a.suppressDiscHover = false;
     dragMeta.current = {
       startX: e.clientX,
       startY: e.clientY,
       lastX: e.clientX,
       lastT: performance.now(),
       startRotY: a.targetRotY,
-      startSlide: a.targetSlide,
+      startSlide: a.slide,
       velX: 0,
       moved: 0,
       backCandidate: null,
@@ -1334,38 +1737,61 @@ function InspectScene(p: {
     <>
       <ambientLight intensity={1.32} />
       <directionalLight
-        position={[-110, 140, 680]}
+        ref={lightRef}
+        position={[-55, 75, 680]}
         intensity={2.15}
         castShadow
         shadow-mapSize={[1024, 1024]}
         shadow-radius={4}
         shadow-camera-left={-380}
         shadow-camera-right={380}
-        shadow-camera-top={320}
+        shadow-camera-top={400}
         shadow-camera-bottom={-320}
-        shadow-camera-near={200}
+        shadow-camera-near={150}
         shadow-camera-far={1200}
         shadow-bias={-0.0005}
         shadow-normalBias={0.8}
       />
       <directionalLight position={[260, -120, 260]} intensity={0.42} />
 
-      <mesh position={[0, 0, -148]} receiveShadow raycast={NO_RAYCAST}>
-        <planeGeometry args={[2000, 1400]} />
-        <shadowMaterial ref={shadowMatRef} transparent opacity={0} />
+      <mesh ref={shadowPlaneRef} position={[0, 0, -165]} renderOrder={-2} receiveShadow raycast={NO_RAYCAST}>
+        <planeGeometry args={[5000, 3000]} />
+        <shadowMaterial ref={shadowMatRef} transparent opacity={0} depthWrite={false} />
       </mesh>
+
+      {/* Depth-only occluder pool synced to the crate stopper & front neighbors during enter/exit */}
+      <group ref={occluderGroupRef} visible={false}>
+        {OCCLUDER_INDICES.map((i) => (
+          <mesh
+            key={i}
+            ref={(el) => { occluderMeshRefs.current[i] = el; }}
+            visible={false}
+            renderOrder={-1}
+            raycast={NO_RAYCAST}
+          >
+            <boxGeometry args={[1, 1, 1]} />
+            <meshBasicMaterial colorWrite={false} depthWrite />
+          </mesh>
+        ))}
+      </group>
 
       <group ref={rootRef} visible={false}>
         <group ref={jacketRef}>
+          {/* Sliding vinyl disc housed between the two cards, opening right (+X) */}
           <group
             ref={discGroupRef}
             position={[DISC_TUCKED, 0, 0]}
             onPointerDown={startDiscDrag}
             onPointerOver={(e) => {
               e.stopPropagation();
+              const fl = flightRef.current;
+              if (fl.mode === "exit" || fl.mode === "finishing") return;
+              animRef.current.discHovered = true;
               if (animRef.current.dragging === "none") pRef.current.onCursorChange("ew-resize");
             }}
             onPointerOut={() => {
+              animRef.current.discHovered = false;
+              animRef.current.suppressDiscHover = false;
               if (animRef.current.dragging === "none") pRef.current.onCursorChange("default");
             }}
           >
@@ -1401,6 +1827,7 @@ function InspectScene(p: {
             </group>
           </group>
 
+          {/* Front card */}
           <mesh
             position={[0, 0, (CAVITY + CARD_T) / 2]}
             castShadow
@@ -1427,6 +1854,7 @@ function InspectScene(p: {
             <meshStandardMaterial map={frontTex} roughness={0.82} />
           </mesh>
 
+          {/* Back card */}
           <mesh
             position={[0, 0, -(CAVITY + CARD_T) / 2]}
             castShadow
@@ -1468,6 +1896,7 @@ function InspectScene(p: {
             <meshStandardMaterial map={backTex} roughness={0.88} />
           </mesh>
 
+          {/* Three glued jacket edges (right edge +X stays open for the record) */}
           <mesh position={[-J / 2 + WALL / 2, 0, 0]} castShadow raycast={NO_RAYCAST}>
             <boxGeometry args={[WALL, J, CAVITY]} />
             <meshStandardMaterial color={edgeColor} roughness={0.88} />
@@ -1492,8 +1921,6 @@ export default function Inspect(p: Props) {
   const [displayItem, setDisplayItem] = useState<InspectItem | null>(item);
   const [phase, setPhase] = useState<InspectPhase>(item ? "enter" : "closed");
   const [openSeq, setOpenSeq] = useState(0);
-  const [isBack, setIsBack] = useState(false);
-  const [isDiscOut, setIsDiscOut] = useState(false);
   const [cursor, setCursor] = useState("default");
   const [scrollTick, setScrollTick] = useState(0);
 
@@ -1504,8 +1931,7 @@ export default function Inspect(p: Props) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
-  const stampRef = useRef<HTMLDivElement>(null);
-  const chrome = useMemo<ChromeRefs>(() => ({ scrim: scrimRef, top: topRef, dock: dockRef, stamp: stampRef }), []);
+  const chrome = useMemo<ChromeRefs>(() => ({ scrim: scrimRef, top: topRef, dock: dockRef }), []);
 
   const scrollRef = useRef(0);
   const isBackRef = useRef(false);
@@ -1514,16 +1940,15 @@ export default function Inspect(p: Props) {
   const prevOpenKeyRef = useRef<string | null>(null);
 
   const controlRef = useRef<ControlRef>({
-    toggleFlip: () => {},
-    toggleDisc: () => {},
     tuckAndExit: () => {},
   });
 
-  isBackRef.current = isBack;
+  const handleSideChange = useCallback((isBack: boolean) => {
+    isBackRef.current = isBack;
+  }, []);
 
   const itemKey = item ? `${item.source}:${item.title}:${item.tracks[0]?.id ?? ""}` : null;
 
-  // Synchronously flip phase/openSeq BEFORE paint so opening never skips a frame behind the source sleeve
   useLayoutEffect(() => {
     if (item && itemKey) {
       const isNewOpen = prevOpenKeyRef.current !== itemKey || closingRef.current;
@@ -1649,7 +2074,7 @@ export default function Inspect(p: Props) {
           dpr={[1, 2]}
           frameloop={isLive ? "always" : "demand"}
           gl={{ alpha: true, antialias: true, powerPreference: "high-performance" }}
-          camera={{ fov: 30, position: [0, 0, 820], near: 10, far: 4000 }}
+          camera={{ fov: INSPECT_FOV, position: [0, 0, 820], near: 10, far: 4000 }}
           onPointerMissed={() => {
             if (!isLive || phase === "exit") return;
             if (performance.now() - lastDragEndRef.current < 180) return;
@@ -1671,8 +2096,7 @@ export default function Inspect(p: Props) {
             lastDragEndRef={lastDragEndRef}
             chrome={chrome}
             controlRef={controlRef}
-            onSideChange={setIsBack}
-            onDiscOutChange={setIsDiscOut}
+            onSideChange={handleSideChange}
             onCursorChange={setCursor}
             onPlayTrack={(tIdx) => pRef.current.onPlay(tIdx)}
             onPlayTrackNext={p.onPlayTrackNext}
@@ -1709,25 +2133,8 @@ export default function Inspect(p: Props) {
           {activeItem.source === "queue" && !activeItem.isCurrent && p.onRemove && (
             <button className="insp-btn insp-btn-danger" onClick={() => pRef.current.onRemove?.()}>Remove</button>
           )}
-
-          <div className="insp-div" />
-
-          <button
-            className={"insp-btn" + (isBack ? " insp-btn-on" : "")}
-            onClick={() => controlRef.current.toggleFlip()}
-          >
-            {isBack ? "Front" : "Flip"}
-          </button>
-          <button
-            className={"insp-btn" + (isDiscOut ? " insp-btn-on" : "")}
-            onClick={() => controlRef.current.toggleDisc()}
-          >
-            {isDiscOut ? "Tuck disc" : "Pull disc"}
-          </button>
         </div>
       </div>
-
-      <div ref={stampRef} className="insp-stamp">Drag sleeve to turn · Drag disc to slide · Wheel to scroll tracklist</div>
     </div>
   );
 }
