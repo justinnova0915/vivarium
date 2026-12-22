@@ -1,7 +1,9 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import type { ThreeEvent } from "@react-three/fiber";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { registerImage } from "./Inspect";
+import type { InspectOrigin } from "./Inspect";
 import "./queue.css";
 
 export type QueueTrack = {
@@ -43,13 +45,19 @@ export type PendingDrop = {
   ids: string[];
 };
 
+export type ExtractRequest = {
+  id: string;
+  seq: number;
+};
+
+export type OriginGetter = (id: string) => InspectOrigin | null;
+
 type RepeatMode = "off" | "all" | "one";
 type Orientation = "vertical" | "horizontal";
 
 type SleeveAnim = {
   pos: number;
   rotX: number;
-  rotY: number;
   tz: number;
   discPeek: number;
 };
@@ -71,16 +79,23 @@ type Props = {
   emptyText?: string;
   activeOnPlatterId?: string | null;
   flyingId?: string | null;
+  inspectedId?: string | null;
+  hideInspected?: boolean;
+  quietHideId?: string | null;
+  paused?: boolean;
+  originGetterRef?: React.MutableRefObject<OriginGetter | null>;
   hiddenSleeveIds?: string[];
   pendingDrop?: PendingDrop | null;
+  extractReq?: ExtractRequest | null;
   onDropTargets?: (seq: number, targets: DropTarget[]) => void;
   fmt: (s: number) => string;
-  onJump: (i: number, trackIdx?: number) => void;
+  onInspect?: (i: number, origin?: InspectOrigin) => void;
+  onJump?: (i: number, trackIdx?: number) => void;
   onQueueSingle?: (track: QueueTrack, artKey: string) => void;
   onExtractStart?: (i: number, trackIdx?: number) => void;
   onLaunch?: (i: number, origin: DiscLaunch) => void;
-  onRemove: (i: number) => void;
-  onReorder: (from: number, to: number) => void;
+  onRemove?: (i: number) => void;
+  onReorder?: (from: number, to: number) => void;
   onShuffle: () => void;
   onCycleRepeat: () => void;
   onClear: () => void;
@@ -89,8 +104,18 @@ type Props = {
 const W = 256;
 const H = 256;
 const HIT_CROSS_PAD = 24;
-const THICK_V = 14;
-const THICK_H = 12;
+
+// Hollow two-card jacket dimensions (open top in tray, open right edge in rail)
+const CARD_T = 1.0;
+const CAVITY = 2.0;
+const WALL_W = 2.0;
+const THICK_V = CARD_T * 2 + CAVITY; // 4
+const THICK_H = CARD_T * 2 + CAVITY; // 4
+const DISC_THICK = 1.2;
+const DISC_R = W * 0.45;
+
+const DEG = Math.PI / 180;
+const REST_RX = 70 * DEG; // leaning back 20° from upright so the front cover tips toward the viewer
 const STEP_V = 24;
 const GAP_H = 20;
 const STEP_H_FLAT = W + GAP_H;
@@ -99,42 +124,73 @@ const TOP_PAD = 28;
 const LEFT_PAD_H = 24;
 const H_WORLD_H = H + 32;
 const FOV = 28;
-const DEG = Math.PI / 180;
 const H_MAX_HALF_ANGLE = 8 * DEG;
-const DISC_R = W * 0.45;
 const WHEEL_STEP = 45;
 const MAX_FLY_FRAME = 4;
 
-// vertical deep crate enclosure dimensions
+// Vertical leaning crate dimensions (floor meets the bottom edge of a 70° sleeve)
 const BACK_CLEAR = 18;
 const RAIL_H = 3;
-const FLOOR_Z_V = H + RAIL_H;
+const FLOOR_Z_V = Math.ceil(H * Math.sin(REST_RX) + (THICK_V / 2) * Math.cos(REST_RX)) + RAIL_H;
 const RAIL_OFFSET = 74;
 const BOOKEND_THICK = 14;
 const BOOKEND_GAP = 4;
-const BOOKEND_H_V = H - 14;
+const BOOKEND_H_V = FLOOR_Z_V - RAIL_H - 14;
+const REST_DEPTH_Y = H * Math.cos(REST_RX) + (THICK_V / 2) * Math.sin(REST_RX);
 
-// horizontal shallow face-up display tray dimensions
-const FLAT_BIN_DEPTH = 48;
+// Horizontal shallow face-up display tray dimensions
+const FLAT_BIN_DEPTH = 32;
 const FLAT_REST_Z = -FLAT_BIN_DEPTH + RAIL_H + THICK_H / 2;
-const FLAT_HOVER_Z = -18;
-const FLAT_BOOKEND_H = 38;
+const FLAT_HOVER_Z = -10;
+const FLAT_BOOKEND_H = 26;
 const FLAT_DISC_PEEK = 46;
-
-// back-cover liner card tracklist layout (256x256 local coords)
-const BACK_HEAD_Y = 44;
-const BACK_ROW_H = 21;
-const BACK_MAX_ROWS = 9;
 
 const Z_PLANE = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 const TMP_PT = new THREE.Vector3();
 const TMP_SLOT = new THREE.Vector3();
 const TMP_DISC = new THREE.Vector3();
 const TMP_EDGE = new THREE.Vector3();
+const TMP_ORIGIN_C = new THREE.Vector3();
+const TMP_ORIGIN_E = new THREE.Vector3();
 const NO_RAYCAST = () => null;
 
-const frontExtentV = (rx: number) => H * Math.cos(rx) + (THICK_V / 2) * Math.sin(rx);
-const backExtentV = (rx: number) => (THICK_V / 2) * Math.sin(rx);
+// Minimum vertical separation between sleeve i-1 (prevRot) and sleeve i (currRot).
+// Keeps parallel leaning sleeves tightly shingled while preventing clipping or occlusion when lifted flat.
+const minSepV = (prevRot: number, currRot: number) => {
+  const halfT = THICK_V / 2;
+  let req = STEP_V;
+
+  if (prevRot > 0.005 && currRot > 0.005) {
+    const sinP = Math.sin(prevRot);
+    const sinC = Math.sin(currRot);
+    const zPrevTop = halfT * Math.cos(prevRot);
+    const zPrevBot = -H * sinP + halfT * Math.cos(prevRot);
+    const zCurrTop = -halfT * Math.cos(currRot);
+    const zCurrBot = -H * sinC - halfT * Math.cos(currRot);
+    const zHi = Math.min(zPrevTop, zCurrTop);
+    const zLo = Math.max(zPrevBot, zCurrBot);
+    if (zLo <= zHi) {
+      const sepAt = (z: number) => {
+        const tP = Math.max(0, Math.min(H, (halfT * Math.cos(prevRot) - z) / sinP));
+        const tC = Math.max(0, Math.min(H, (-halfT * Math.cos(currRot) - z) / sinC));
+        return tP * Math.cos(prevRot) - tC * Math.cos(currRot) + halfT * (sinP + sinC);
+      };
+      req = Math.max(req, sepAt(zLo), sepAt(zHi));
+    }
+  } else if (prevRot > 0.005 && currRot <= 0.005) {
+    const tPrev = (halfT * Math.cos(prevRot) + halfT) / Math.sin(prevRot);
+    req = Math.max(req, tPrev * Math.cos(prevRot) + halfT * Math.sin(prevRot));
+  }
+
+  if (prevRot < REST_RX - 0.001) {
+    const openFrac = Math.max(0, Math.min(1, (REST_RX - prevRot) / REST_RX));
+    const fullSpread = Math.max(STEP_V, H * Math.cos(prevRot) + GAP + halfT * Math.sin(currRot));
+    const blended = STEP_V + (fullSpread - STEP_V) * Math.min(1, openFrac * 1.6);
+    req = Math.max(req, blended);
+  }
+
+  return req;
+};
 
 const horizontalDist = (worldW: number, worldH: number) =>
   Math.max(
@@ -153,7 +209,6 @@ const horizontalContentSpan = (count: number) =>
 const prefersReducedMotion = () =>
   typeof window !== "undefined" &&
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
 
 function makeGrooveTex() {
   const c = document.createElement("canvas");
@@ -277,57 +332,6 @@ function drawCroppedArt(g: CanvasRenderingContext2D, img: HTMLImageElement | nul
   }
 }
 
-
-function drawTopEdge(
-  c: HTMLCanvasElement,
-  p: { i: number; item: QueueSleeve; durText: string; isNow: boolean; isHovered: boolean }
-) {
-  const S = 3;
-  if (c.width !== W * S || c.height !== THICK_V * S) {
-    c.width = W * S;
-    c.height = THICK_V * S;
-  }
-  const g = c.getContext("2d")!;
-  g.setTransform(S, 0, 0, S, 0, 0);
-
-  g.fillStyle = p.isNow ? "#ff4f1f" : "#ecebe6";
-  g.fillRect(0, 0, W, THICK_V);
-
-  g.fillStyle = "#262624";
-  g.fillRect(4, 1.5, W - 8, 1.5);
-
-  g.strokeStyle = p.isHovered ? "#171716" : "rgba(23,23,22,0.28)";
-  g.lineWidth = 0.75;
-  g.strokeRect(0.375, 0.375, W - 0.75, THICK_V - 0.75);
-
-  const ty = 8.8;
-  g.fillStyle = p.isNow ? "rgba(23,23,22,0.9)" : "rgba(23,23,22,0.55)";
-  g.font = "700 9px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-  g.textAlign = "left";
-  g.textBaseline = "middle";
-  g.fillText(String(p.i + 1).padStart(2, "0"), 7, ty);
-
-  const rightEdge = p.isNow ? W - 7 : W - 20;
-  g.fillStyle = p.isNow ? "rgba(23,23,22,0.75)" : "rgba(23,23,22,0.55)";
-  g.font = "400 8.5px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-  g.textAlign = "right";
-  const tag = p.item.kind === "single" ? "CUT" : `${p.item.tracks.length}T`;
-  g.fillText(`${tag} · ${p.durText}`, rightEdge, ty);
-
-  if (!p.isNow) {
-    g.fillStyle = p.isHovered ? "rgba(23,23,22,0.85)" : "rgba(23,23,22,0.52)";
-    g.font = "400 11px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.fillText("×", W - 11, ty - 0.4);
-  }
-
-  g.fillStyle = "#171716";
-  g.font = "600 9px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-  g.textAlign = "left";
-  g.fillText(trimText(g, p.item.title, rightEdge - 78), 24, ty);
-}
-
-
 function drawCoverFace(
   c: HTMLCanvasElement,
   p: {
@@ -336,7 +340,6 @@ function drawCoverFace(
     durText: string;
     isNow: boolean;
     isHovered: boolean;
-    isRemoveHovered: boolean;
     flatMode: boolean;
     img: HTMLImageElement | null;
   }
@@ -351,11 +354,16 @@ function drawCoverFace(
 
   drawCroppedArt(g, p.img, p.item.title);
 
-  if (p.flatMode) {
-    g.fillStyle = "rgba(23,23,22,0.42)";
-    g.fillRect(W - 2.5, 4, 2.5, H - 8);
+  // Vertical leaning crate: pure unobstructed cover art with no overlay text, header strip, or cards.
+  if (!p.flatMode) {
+    g.strokeStyle = p.isNow ? "#ff4f1f" : p.isHovered ? "#171716" : "rgba(23,23,22,0.28)";
+    g.lineWidth = p.isNow ? 4 : p.isHovered ? 2.5 : 1.5;
+    const inset = g.lineWidth / 2;
+    g.strokeRect(inset, inset, W - g.lineWidth, H - g.lineWidth);
+    return;
   }
 
+  // Horizontal rail: stays face-up with title on cover; flip/remove icons removed.
   const grad = g.createLinearGradient(0, H - 84, 0, H);
   grad.addColorStop(0, "rgba(23,23,22,0)");
   grad.addColorStop(0.5, "rgba(23,23,22,0.62)");
@@ -363,183 +371,46 @@ function drawCoverFace(
   g.fillStyle = grad;
   g.fillRect(0, H - 84, W, 84);
 
-  // Top-left badge (index + CUT/LP tag)
-  if (p.flatMode) {
-    g.fillStyle = p.isNow ? "#ff4f1f" : "rgba(23,23,22,0.84)";
-    g.fillRect(8, 8, 30, 22);
-    g.fillStyle = p.isNow ? "#171716" : "#f4f3ef";
-    g.font = "700 12px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    g.fillText(String(p.i + 1).padStart(2, "0"), 23, 19.5);
-  }
+  g.fillStyle = p.isNow ? "#ff4f1f" : "rgba(23,23,22,0.84)";
+  g.fillRect(8, 8, 30, 22);
+  g.fillStyle = p.isNow ? "#171716" : "#f4f3ef";
+  g.font = "700 12px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText(String(p.i + 1).padStart(2, "0"), 23, 19.5);
 
   if (p.item.kind === "single") {
-    const bx = p.flatMode ? 42 : 8;
     g.fillStyle = "#e8e7e3";
-    g.fillRect(bx, 8, 36, 22);
+    g.fillRect(42, 8, 36, 22);
     g.fillStyle = "#171716";
     g.font = "700 10px 'Helvetica Neue', Helvetica, Arial, sans-serif";
     g.textAlign = "center";
     g.textBaseline = "middle";
-    g.fillText("CUT", bx + 18, 19.5);
-  }
-
-  // Subtle top-right flip cue for multi-track releases (click or right-click to flip)
-  const canFlip = p.item.tracks.length > 1;
-  if (canFlip && p.isHovered) {
-    const fx = !p.isNow && p.flatMode ? W - 64 : W - 36;
-    g.fillStyle = "rgba(23,23,22,0.82)";
-    g.fillRect(fx, 8, 28, 22);
-    g.fillStyle = "#f4f3ef";
-    g.font = "700 9.5px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    g.fillText("↺", fx + 14, 19.5);
-  }
-
-  // Top-right remove button on non-active flat covers
-  if (p.flatMode && !p.isNow) {
-    g.fillStyle = p.isRemoveHovered
-      ? "#ff4f1f"
-      : p.isHovered
-        ? "rgba(23,23,22,0.86)"
-        : "rgba(23,23,22,0.52)";
-    g.fillRect(W - 34, 8, 26, 26);
-    g.fillStyle = p.isRemoveHovered ? "#171716" : "#f4f3ef";
-    g.font = "500 18px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    g.fillText("×", W - 21, 20.5);
+    g.fillText("CUT", 60, 19.5);
   }
 
   g.fillStyle = "#f4f3ef";
   g.textAlign = "left";
   g.textBaseline = "alphabetic";
-  g.font = p.flatMode ? "600 15px 'Helvetica Neue', Helvetica, Arial, sans-serif" : "600 12px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-  g.fillText(trimText(g, p.item.title, W - 24), 12, p.flatMode ? H - 30 : H - 22);
+  g.font = "600 15px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+  g.fillText(trimText(g, p.item.title, W - 24), 12, H - 30);
 
   g.fillStyle = "rgba(244,243,239,0.82)";
-  g.font = p.flatMode ? "400 12.5px 'Helvetica Neue', Helvetica, Arial, sans-serif" : "400 11px 'Helvetica Neue', Helvetica, Arial, sans-serif";
+  g.font = "400 12.5px 'Helvetica Neue', Helvetica, Arial, sans-serif";
   g.textAlign = "right";
   const rightMeta = p.item.kind === "release" && p.item.tracks.length > 1
     ? `${p.item.tracks.length} TRK · ${p.durText}`
     : p.durText;
-  g.fillText(rightMeta, W - 12, p.flatMode ? H - 12 : H - 9);
+  g.fillText(rightMeta, W - 12, H - 12);
 
   g.textAlign = "left";
-  g.fillText(trimText(g, p.item.artist || "Unknown artist", W - 104), 12, p.flatMode ? H - 12 : H - 9);
+  g.fillText(trimText(g, p.item.artist || "Unknown artist", W - 104), 12, H - 12);
 
   g.strokeStyle = p.isNow ? "#ff4f1f" : p.isHovered ? "#171716" : "rgba(23,23,22,0.32)";
   g.lineWidth = p.isNow ? 4 : p.isHovered ? 2.5 : 1.5;
   const inset = g.lineWidth / 2;
   g.strokeRect(inset, inset, W - g.lineWidth, H - g.lineWidth);
 }
-
-
-function drawBackFace(
-  c: HTMLCanvasElement,
-  p: {
-    item: QueueSleeve;
-    isNow: boolean;
-    fmt: (s: number) => string;
-    hoveredRow: number | null;
-  }
-) {
-  const S = 2;
-  if (c.width !== W * S || c.height !== H * S) {
-    c.width = W * S;
-    c.height = H * S;
-  }
-  const g = c.getContext("2d")!;
-  g.setTransform(S, 0, 0, S, 0, 0);
-
-  // Matte off-white liner card stock
-  g.fillStyle = "#ecebe6";
-  g.fillRect(0, 0, W, H);
-
-  // Header band
-  g.fillStyle = "#171716";
-  g.fillRect(0, 0, W, 38);
-  g.fillStyle = "#e8e7e3";
-  g.textAlign = "left";
-  g.textBaseline = "alphabetic";
-  g.font = "700 11px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-  g.fillText(trimText(g, p.item.title.toUpperCase(), W - 62), 10, 17);
-  g.fillStyle = "rgba(232,231,227,0.68)";
-  g.font = "400 9.5px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-  g.fillText(
-    trimText(g, `${p.item.artist || "Unknown artist"} · ${p.item.tracks.length} TRK`, W - 62),
-    10,
-    30
-  );
-
-  // Top-right flip-back button
-  g.fillStyle = "#2d2d2a";
-  g.fillRect(W - 44, 8, 36, 22);
-  g.fillStyle = "#e8e7e3";
-  g.font = "700 9.5px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-  g.textAlign = "center";
-  g.textBaseline = "middle";
-  g.fillText("FRONT", W - 26, 19);
-
-  // Numbered tracklist rows
-  const rows = p.item.tracks.slice(0, BACK_MAX_ROWS);
-  rows.forEach((tr, r) => {
-    const ry = BACK_HEAD_Y + r * BACK_ROW_H;
-    const isActiveRow = p.isNow && r === p.item.activeTrackIdx;
-    const isHov = p.hoveredRow === r;
-
-    if (isActiveRow) {
-      g.fillStyle = "#ff4f1f";
-      g.fillRect(6, ry, W - 12, BACK_ROW_H - 1);
-    } else if (isHov) {
-      g.fillStyle = "rgba(23,23,22,0.08)";
-      g.fillRect(6, ry, W - 12, BACK_ROW_H - 1);
-    }
-
-    // thin hairline divider
-    g.fillStyle = "rgba(23,23,22,0.12)";
-    g.fillRect(8, ry + BACK_ROW_H - 1, W - 16, 1);
-
-    const mid = ry + BACK_ROW_H / 2;
-    g.textBaseline = "middle";
-
-    g.fillStyle = isActiveRow ? "#171716" : "rgba(23,23,22,0.52)";
-    g.font = "700 9px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "left";
-    g.fillText(String(r + 1).padStart(2, "0"), 10, mid);
-
-    g.fillStyle = "#171716";
-    g.font = isActiveRow ? "700 9.5px 'Helvetica Neue', Helvetica, Arial, sans-serif" : "500 9.5px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.fillText(trimText(g, tr.title, W - 96), 27, mid);
-
-    g.fillStyle = isActiveRow ? "rgba(23,23,22,0.8)" : "rgba(23,23,22,0.52)";
-    g.font = "400 8.5px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "right";
-    g.fillText(tr.duration ? p.fmt(tr.duration) : "--:--", W - 30, mid);
-
-    // + standalone single CUT button
-    g.fillStyle = isHov ? "#171716" : "rgba(23,23,22,0.45)";
-    g.font = "700 11px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.fillText("+", W - 17, mid);
-  });
-
-  if (p.item.tracks.length > BACK_MAX_ROWS) {
-    g.fillStyle = "rgba(23,23,22,0.5)";
-    g.font = "500 9px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    g.fillText(`+${p.item.tracks.length - BACK_MAX_ROWS} MORE TRACKS`, W / 2, H - 11);
-  }
-
-  g.strokeStyle = p.isNow ? "#ff4f1f" : "rgba(23,23,22,0.32)";
-  g.lineWidth = p.isNow ? 4 : 1.5;
-  const inset = g.lineWidth / 2;
-  g.strokeRect(inset, inset, W - g.lineWidth, H - g.lineWidth);
-}
-
 
 function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<number>; isH: boolean }) {
   const { camera, size, scene } = useThree();
@@ -597,7 +468,7 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
         light.position.set(cam.position.x - 180, 260, 520);
         light.target.position.set(cam.position.x, 0, 0);
       } else {
-        light.position.set(-300, cam.position.y + 400, 500);
+        light.position.set(-260, cam.position.y + 100, 680);
         light.target.position.set(0, cam.position.y, 0);
       }
       light.target.updateMatrixWorld();
@@ -625,10 +496,11 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
   return (
     <directionalLight
       ref={lightRef}
-      position={isH ? [-180, 260, 520] : [-300, 400, 500]}
+      position={isH ? [-180, 260, 520] : [-260, 100, 680]}
       intensity={2.05}
       castShadow
-      shadow-mapSize={[2048, 2048]}
+      shadow-mapSize={[1024, 1024]}
+      shadow-radius={3}
       shadow-camera-left={isH ? -1600 : -350}
       shadow-camera-right={isH ? 1600 : 350}
       shadow-camera-top={isH ? 360 : 800}
@@ -640,7 +512,6 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
     />
   );
 }
-
 
 function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; bookendRef: React.MutableRefObject<THREE.Group | null> }) {
   const { size } = useThree();
@@ -796,7 +667,7 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
     );
   }
 
-  // vertical mode
+  // Vertical crate mode
   const topOriginY = size.height / 2 - TOP_PAD;
   const backInnerY = topOriginY + BACK_CLEAR;
   const backTopY = size.height / 2;
@@ -809,7 +680,7 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
   const fullLen = backTopY - binBottomY;
   const fullCenterY = (backTopY + binBottomY) / 2;
   const slotCenterY = slotTopY - slotLen / 2;
-  const restRearY = topOriginY - Math.max(0, count - 1) * STEP_V - THICK_V / 2 - BOOKEND_GAP;
+  const restRearY = topOriginY - Math.max(0, count - 1) * STEP_V - REST_DEPTH_Y - BOOKEND_GAP;
 
   return (
     <group>
@@ -890,7 +761,7 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
         <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
       </mesh>
       {count > 0 && (
-        <group ref={(el) => { bookendRef.current = el; }} position={[0, restRearY - BOOKEND_THICK / 2, -H + BOOKEND_H_V / 2]}>
+        <group ref={(el) => { bookendRef.current = el; }} position={[0, restRearY - BOOKEND_THICK / 2, -FLOOR_Z_V + RAIL_H + BOOKEND_H_V / 2]}>
           <mesh castShadow receiveShadow raycast={NO_RAYCAST}>
             <boxGeometry args={[innerW - 4, BOOKEND_THICK, BOOKEND_H_V]} />
             <meshStandardMaterial attach="material-0" color="#363633" roughness={0.8} />
@@ -914,26 +785,27 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
   );
 }
 
-
 function HoverCatch(p: {
   count: number;
   isH: boolean;
   hoverIdx: number | null;
   ignorePointer: React.MutableRefObject<boolean>;
   extractRef: React.MutableRefObject<ExtractState | null>;
+  inspectedIdRef: React.MutableRefObject<string | null>;
   onClear: () => void;
 }) {
   const { size } = useThree();
-  const push = H + GAP + THICK_V / 2 - STEP_V;
+  const push = H + GAP - STEP_V;
   const openExtra = p.hoverIdx !== null ? push : 0;
-  const stackTopY = size.height / 2 - TOP_PAD + 15;
-  const stackBottomY = size.height / 2 - TOP_PAD - Math.max(0, p.count - 1) * STEP_V - openExtra - 28;
+  const stackTopY = size.height / 2 - TOP_PAD + 12;
+  const stackBottomY =
+    size.height / 2 - TOP_PAD - Math.max(0, p.count - 1) * STEP_V - openExtra - REST_DEPTH_Y - 28;
 
   return (
     <mesh
       position={[0, 0, -300]}
       onPointerMove={(e) => {
-        if (p.ignorePointer.current || p.extractRef.current || p.hoverIdx === null) return;
+        if (p.ignorePointer.current || p.extractRef.current || p.inspectedIdRef.current || p.hoverIdx === null) return;
         if (p.isH) {
           p.onClear();
           return;
@@ -950,37 +822,45 @@ function HoverCatch(p: {
   );
 }
 
-
 function Sleeve3D(p: {
   i: number;
   item: QueueSleeve;
   isH: boolean;
   isNow: boolean;
   isHovered: boolean;
-  isFlipped: boolean;
+  isSleeveHidden: boolean;
+  isDiscHidden: boolean;
   ignorePointer: React.MutableRefObject<boolean>;
   extractRef: React.MutableRefObject<ExtractState | null>;
+  inspectedIdRef: React.MutableRefObject<string | null>;
   liveFrac: number;
   durText: string;
   art: string | null;
   grooveTex: THREE.Texture;
-  fmt: (s: number) => string;
   onGroupRef: (el: THREE.Group | null) => void;
-  onFlipRef: (el: THREE.Group | null) => void;
   onHitRef: (el: THREE.Group | null) => void;
   onDiscRef: (el: THREE.Mesh | null) => void;
-  getFlipGroup: () => THREE.Group | null;
   onHover: (i: number) => void;
-  onToggleFlip: (id: string) => void;
-  onClick: (trackIdx?: number) => void;
-  onQueueSingle?: (track: QueueTrack, artKey: string) => void;
-  onRemove: () => void;
+  onClick: () => void;
 }) {
-  const { i, item, isH, isNow, isHovered, isFlipped, ignorePointer, extractRef, liveFrac, durText, art, grooveTex, fmt } = p;
-  const { size } = useThree();
+  const {
+    i,
+    item,
+    isH,
+    isNow,
+    isHovered,
+    isSleeveHidden,
+    isDiscHidden,
+    ignorePointer,
+    extractRef,
+    inspectedIdRef,
+    liveFrac,
+    durText,
+    art,
+    grooveTex,
+  } = p;
+  const { size, invalidate } = useThree();
   const [img, setImg] = useState<HTMLImageElement | null>(null);
-  const [removeHovered, setRemoveHovered] = useState(false);
-  const [hoveredRow, setHoveredRow] = useState<number | null>(null);
 
   useEffect(() => {
     if (!art) {
@@ -991,7 +871,10 @@ function Sleeve3D(p: {
     const el = new Image();
     if (!art.startsWith("blob:") && !art.startsWith("data:")) el.crossOrigin = "anonymous";
     el.onload = () => {
-      if (!dead) setImg(el);
+      if (!dead) {
+        registerImage(art, el);
+        setImg(el);
+      }
     };
     el.src = art;
     return () => {
@@ -999,39 +882,15 @@ function Sleeve3D(p: {
     };
   }, [art]);
 
-  const spineCanvas = useMemo(() => document.createElement("canvas"), []);
   const coverCanvas = useMemo(() => document.createElement("canvas"), []);
-  const backCanvas = useMemo(() => document.createElement("canvas"), []);
-  const spineTex = useMemo(() => {
-    const t = new THREE.CanvasTexture(spineCanvas);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    return t;
-  }, [spineCanvas]);
   const coverTex = useMemo(() => {
     const t = new THREE.CanvasTexture(coverCanvas);
     t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = 4;
     return t;
   }, [coverCanvas]);
-  const backTex = useMemo(() => {
-    const t = new THREE.CanvasTexture(backCanvas);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    return t;
-  }, [backCanvas]);
 
-  useEffect(() => () => {
-    spineTex.dispose();
-    coverTex.dispose();
-    backTex.dispose();
-  }, [spineTex, coverTex, backTex]);
-
-  useEffect(() => {
-    if (isH) return;
-    drawTopEdge(spineCanvas, { i, item, durText, isNow, isHovered });
-    spineTex.needsUpdate = true;
-  }, [spineCanvas, spineTex, isH, i, item, durText, isNow, isHovered]);
+  useEffect(() => () => coverTex.dispose(), [coverTex]);
 
   useEffect(() => {
     drawCoverFace(coverCanvas, {
@@ -1040,143 +899,31 @@ function Sleeve3D(p: {
       durText,
       isNow,
       isHovered,
-      isRemoveHovered: !isNow && removeHovered,
       flatMode: isH,
       img,
     });
     coverTex.needsUpdate = true;
-  }, [coverCanvas, coverTex, i, item, durText, isNow, isHovered, removeHovered, isH, img]);
-
-  useEffect(() => {
-    drawBackFace(backCanvas, { item, isNow, fmt, hoveredRow });
-    backTex.needsUpdate = true;
-  }, [backCanvas, backTex, item, isNow, fmt, hoveredRow]);
-
-  useEffect(() => {
-    if (isNow && removeHovered) setRemoveHovered(false);
-  }, [isNow, removeHovered]);
+    invalidate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [coverCanvas, coverTex, i, item.title, item.artist, item.kind, item.tracks.length, durText, isNow, isHovered, isH, img, invalidate]);
 
   const unitPx = isH ? size.height / H_WORLD_H : 1;
   const worldW = isH ? size.width / unitPx : size.width;
   const basePos = isH ? -worldW / 2 + LEFT_PAD_H + i * STEP_H_FLAT : size.height / 2 - TOP_PAD - i * STEP_V;
 
-  // Map a raycast hit on the flipped back face (material-5) into 256x256 top-down canvas coords
-  const toBackCanvasCoords = (e: ThreeEvent<MouseEvent | PointerEvent>) => {
-    const fg = p.getFlipGroup();
-    if (!fg) return null;
-    const local = fg.worldToLocal(e.point.clone());
-    // In flipGroup local space on the -Z face, x is inverted relative to viewer when rotated 180 deg around Y
-    const cx = W / 2 - local.x;
-    const cy = H / 2 - local.y;
-    return { cx, cy };
-  };
-
-  const toFrontCanvasCoords = (e: ThreeEvent<MouseEvent | PointerEvent>) => {
-    const fg = p.getFlipGroup();
-    if (!fg) return null;
-    const local = fg.worldToLocal(e.point.clone());
-    return { cx: local.x + W / 2, cy: H / 2 - local.y };
-  };
-
   const handleOver = (e: ThreeEvent<PointerEvent>) => {
     e.stopPropagation();
-    if (!ignorePointer.current && !extractRef.current) p.onHover(i);
+    if (!ignorePointer.current && !extractRef.current && !inspectedIdRef.current) p.onHover(i);
   };
 
-  const handleMove = (e: ThreeEvent<PointerEvent>) => {
+  const handleClick = (e: ThreeEvent<MouseEvent>) => {
     e.stopPropagation();
-    if (!ignorePointer.current && !extractRef.current) p.onHover(i);
-
-    if (isFlipped) {
-      const pt = toBackCanvasCoords(e);
-      if (!pt) return;
-      if (pt.cy >= BACK_HEAD_Y && pt.cy < BACK_HEAD_Y + BACK_ROW_H * BACK_MAX_ROWS) {
-        const r = Math.floor((pt.cy - BACK_HEAD_Y) / BACK_ROW_H);
-        setHoveredRow(r >= 0 && r < item.tracks.length ? r : null);
-      } else {
-        setHoveredRow(null);
-      }
-      return;
-    }
-
-    if (isH && !isNow) {
-      const pt = toFrontCanvasCoords(e);
-      if (!pt) return;
-      const over = pt.cx >= W - 36 && pt.cx <= W && pt.cy >= 4 && pt.cy <= 36;
-      setRemoveHovered((prev) => (prev === over ? prev : over));
-    }
+    if (!extractRef.current && !inspectedIdRef.current) p.onClick();
   };
 
-  const handleOut = () => {
-    setRemoveHovered(false);
-    setHoveredRow(null);
-  };
-
-  const handleContextMenu = (e: ThreeEvent<MouseEvent>) => {
-    e.stopPropagation();
-    e.nativeEvent.preventDefault();
-    if (item.tracks.length > 1) p.onToggleFlip(item.id);
-  };
-
-  const handleSlotClick = (e: ThreeEvent<MouseEvent>) => {
-    e.stopPropagation();
-    if (!isNow && !isHovered && e.point.x > W / 2 - 22) {
-      p.onRemove();
-      return;
-    }
-    p.onClick();
-  };
-
-  const handleJacketClick = (e: ThreeEvent<MouseEvent>) => {
-    e.stopPropagation();
-    if (isFlipped) {
-      const pt = toBackCanvasCoords(e);
-      if (!pt) return;
-      // Top-right FRONT flip-back button
-      if (pt.cy <= 38 && pt.cx >= W - 50) {
-        p.onToggleFlip(item.id);
-        return;
-      }
-      if (pt.cy >= BACK_HEAD_Y && pt.cy < BACK_HEAD_Y + BACK_ROW_H * BACK_MAX_ROWS) {
-        const r = Math.floor((pt.cy - BACK_HEAD_Y) / BACK_ROW_H);
-        if (r >= 0 && r < item.tracks.length) {
-          // Right edge '+' queues the individual track as a standalone CUT single
-          if (pt.cx >= W - 28 && p.onQueueSingle) {
-            p.onQueueSingle(item.tracks[r], item.artKey);
-            return;
-          }
-          p.onClick(r);
-          return;
-        }
-      }
-      p.onToggleFlip(item.id);
-      return;
-    }
-
-    const pt = toFrontCanvasCoords(e);
-    if (pt) {
-      const canFlip = item.tracks.length > 1;
-      if (isH && !isNow && pt.cx >= W - 36 && pt.cy >= 4 && pt.cy <= 36) {
-        p.onRemove();
-        return;
-      }
-      if (canFlip && isHovered) {
-        const fx = !isNow && isH ? W - 64 : W - 36;
-        if (pt.cx >= fx && pt.cx <= fx + 30 && pt.cy >= 4 && pt.cy <= 34) {
-          p.onToggleFlip(item.id);
-          return;
-        }
-      }
-    }
-
-    if (!isH && !isNow && e.face?.materialIndex === 2 && e.point.x > W / 2 - 22) {
-      p.onRemove();
-      return;
-    }
-    p.onClick();
-  };
-
-  const sideColor = isNow ? "#cf4018" : "#bdbcb6";
+  const edgeColor = isNow ? "#cf4018" : "#bdbcb6";
+  const backColor = "#ecebe6";
+  const innerColor = "#2f2f2c";
 
   if (isH) {
     const barMaxW = W - 4;
@@ -1185,27 +932,57 @@ function Sleeve3D(p: {
     return (
       <group
         ref={p.onGroupRef}
+        visible={!isSleeveHidden}
         position={[basePos, 0, FLAT_REST_Z]}
         onPointerOver={handleOver}
-        onPointerMove={handleMove}
-        onPointerOut={handleOut}
-        onClick={handleJacketClick}
-        onContextMenu={handleContextMenu}
+        onClick={handleClick}
       >
-        <group ref={p.onFlipRef} position={[W / 2, 0, 0]}>
-          <mesh ref={p.onDiscRef} position={[-2, 0, -1.5]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
-            <cylinderGeometry args={[DISC_R, DISC_R, 1.6, 64]} />
+        <group position={[W / 2, 0, 0]}>
+          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[-2, 0, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
+            <cylinderGeometry args={[DISC_R, DISC_R, DISC_THICK, 64]} />
             <meshStandardMaterial map={grooveTex} roughness={0.45} />
           </mesh>
-          <mesh castShadow receiveShadow>
-            <boxGeometry args={[W, H, THICK_H]} />
-            <meshStandardMaterial attach="material-0" color={sideColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-1" color={sideColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={sideColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color={sideColor} roughness={0.9} />
+          <mesh position={[0, 0, (CAVITY + CARD_T) / 2]} castShadow receiveShadow>
+            <boxGeometry args={[W, H, CARD_T]} />
+            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
             <meshStandardMaterial attach="material-4" map={coverTex} roughness={0.82} />
-            <meshStandardMaterial attach="material-5" map={backTex} roughness={0.88} />
+            <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.95} />
           </mesh>
+          <mesh position={[0, 0, -(CAVITY + CARD_T) / 2]} castShadow receiveShadow>
+            <boxGeometry args={[W, H, CARD_T]} />
+            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-4" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-5" color={backColor} roughness={0.88} />
+          </mesh>
+          <mesh position={[0, H / 2 - WALL_W / 2, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[W, WALL_W, CAVITY]} />
+            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
+          </mesh>
+          <mesh position={[0, -H / 2 + WALL_W / 2, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[W, WALL_W, CAVITY]} />
+            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
+          </mesh>
+          <mesh position={[-W / 2 + WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[WALL_W, H - WALL_W * 2, CAVITY]} />
+            <meshStandardMaterial color={edgeColor} roughness={0.9} />
+          </mesh>
+
           {isNow && (
             <group position={[0, -H / 2 + 2.5, THICK_H / 2 + 0.25]}>
               <mesh raycast={NO_RAYCAST}>
@@ -1223,16 +1000,17 @@ function Sleeve3D(p: {
     );
   }
 
-  // vertical mode
-  const hitTop = i === 0 ? 15 : 7;
-  const hitH = hitTop + 17;
-  const hitCenterY = (hitTop - 17) / 2;
+  // Vertical leaning crate mode (two thin cards glued on left/right/bottom, open top +Y)
+  const hitTop = i === 0 ? 10 : 4;
+  const hitBottom = 20;
+  const hitH = hitTop + hitBottom;
+  const hitCenterY = (hitTop - hitBottom) / 2;
   const progSpan = Math.max(0.01, W * liveFrac);
 
   return (
     <>
-      <group ref={p.onHitRef} position={[0, basePos, 1]}>
-        <mesh position={[0, hitCenterY, 0]} onPointerOver={handleOver} onClick={handleSlotClick}>
+      <group ref={p.onHitRef} position={[0, basePos, 2]}>
+        <mesh position={[0, hitCenterY, 0]} onPointerOver={handleOver} onClick={handleClick}>
           <planeGeometry args={[W + HIT_CROSS_PAD, hitH]} />
           <meshBasicMaterial transparent opacity={0} depthWrite={false} />
         </mesh>
@@ -1240,37 +1018,62 @@ function Sleeve3D(p: {
 
       <group
         ref={p.onGroupRef}
+        visible={!isSleeveHidden}
         position={[0, basePos, 0]}
-        rotation={[Math.PI / 2, 0, 0]}
+        rotation={[REST_RX, 0, 0]}
         onPointerOver={handleOver}
-        onPointerMove={handleMove}
-        onPointerOut={handleOut}
-        onClick={handleJacketClick}
-        onContextMenu={handleContextMenu}
+        onClick={handleClick}
       >
-        <group ref={p.onFlipRef} position={[0, -H / 2, 0]}>
-          <mesh ref={p.onDiscRef} position={[0, -2, -4.75]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
-            <cylinderGeometry args={[DISC_R, DISC_R, 1.6, 64]} />
+        <group position={[0, -H / 2, 0]}>
+          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[0, H / 2 - DISC_R - 6, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
+            <cylinderGeometry args={[DISC_R, DISC_R, DISC_THICK, 64]} />
             <meshStandardMaterial map={grooveTex} roughness={0.45} />
           </mesh>
-          <mesh castShadow receiveShadow>
-            <boxGeometry args={[W, H, THICK_V]} />
-            <meshStandardMaterial attach="material-0" color={sideColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-1" color={sideColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" map={spineTex} roughness={0.85} />
-            <meshStandardMaterial attach="material-3" color={sideColor} roughness={0.9} />
+          <mesh position={[0, 0, (CAVITY + CARD_T) / 2]} castShadow receiveShadow>
+            <boxGeometry args={[W, H, CARD_T]} />
+            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
             <meshStandardMaterial attach="material-4" map={coverTex} roughness={0.82} />
-            <meshStandardMaterial attach="material-5" map={backTex} roughness={0.88} />
+            <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.95} />
           </mesh>
+          <mesh position={[0, 0, -(CAVITY + CARD_T) / 2]} castShadow receiveShadow>
+            <boxGeometry args={[W, H, CARD_T]} />
+            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-4" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-5" color={backColor} roughness={0.88} />
+          </mesh>
+          <mesh position={[-W / 2 + WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[WALL_W, H, CAVITY]} />
+            <meshStandardMaterial color={edgeColor} roughness={0.9} />
+          </mesh>
+          <mesh position={[W / 2 - WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[WALL_W, H, CAVITY]} />
+            <meshStandardMaterial color={edgeColor} roughness={0.9} />
+          </mesh>
+          <mesh position={[0, -H / 2 + WALL_W / 2, 0]} raycast={NO_RAYCAST}>
+            <boxGeometry args={[W - WALL_W * 2, WALL_W, CAVITY]} />
+            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.95} />
+            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
+            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
+          </mesh>
+
           {isNow && (
-            <group position={[0, H / 2 + 0.3, THICK_V / 2 - 1.5]} rotation={[-Math.PI / 2, 0, 0]}>
-              <mesh>
+            <group position={[0, H / 2 - 1, THICK_V / 2 + 0.2]}>
+              <mesh raycast={NO_RAYCAST}>
                 <planeGeometry args={[W, 2]} />
-                <meshBasicMaterial color="#171716" transparent opacity={0.2} />
+                <meshBasicMaterial color="#171716" transparent opacity={0.28} />
               </mesh>
-              <mesh position={[-W / 2 + progSpan / 2, 0, 0.2]}>
+              <mesh position={[-W / 2 + progSpan / 2, 0, 0.1]} raycast={NO_RAYCAST}>
                 <planeGeometry args={[progSpan, 2]} />
-                <meshBasicMaterial color="#171716" />
+                <meshBasicMaterial color="#ff4f1f" />
               </mesh>
             </group>
           )}
@@ -1280,13 +1083,16 @@ function Sleeve3D(p: {
   );
 }
 
-
 function CrateScene(p: {
+  open: boolean;
   items: QueueSleeve[];
   idx: number;
   isH: boolean;
   hoverIdx: number | null;
-  flippedId: string | null;
+  inspectedId: string | null;
+  hideInspected: boolean;
+  quietHideId: string | null;
+  paused: boolean;
   activeOnPlatterId: string | null;
   flyingId: string | null;
   hiddenSleeveIds?: string[];
@@ -1296,35 +1102,107 @@ function CrateScene(p: {
   liveFrac: number;
   ignorePointer: React.MutableRefObject<boolean>;
   extractRef: React.MutableRefObject<ExtractState | null>;
+  inspectedIdRef: React.MutableRefObject<string | null>;
+  originGetterRef?: React.MutableRefObject<OriginGetter | null>;
   grooveTex: THREE.Texture;
   fmt: (s: number) => string;
   onHover: (i: number) => void;
   onClearHover: () => void;
-  onToggleFlip: (id: string) => void;
-  onRequestSelect: (i: number, trackIdx?: number) => void;
-  onQueueSingle?: (track: QueueTrack, artKey: string) => void;
+  onInspectSleeve: (i: number, origin?: InspectOrigin) => void;
   onLaunch?: (i: number, origin: DiscLaunch) => void;
   onDropTargets?: (seq: number, targets: DropTarget[]) => void;
-  onRemove: (i: number) => void;
 }) {
-  const { items, isH, hoverIdx, flippedId, activeOnPlatterId, flyingId, hiddenSleeveIds, pendingDrop, scrollRef, extractRef } = p;
-  const { size, camera, gl } = useThree();
+  const {
+    items,
+    isH,
+    hoverIdx,
+    inspectedId,
+    hideInspected,
+    quietHideId,
+    paused,
+    activeOnPlatterId,
+    flyingId,
+    hiddenSleeveIds,
+    pendingDrop,
+    scrollRef,
+    extractRef,
+    inspectedIdRef,
+    originGetterRef,
+  } = p;
+  const { size, camera, gl, invalidate } = useThree();
   const groupRefs = useRef<(THREE.Group | null)[]>([]);
-  const flipRefs = useRef<(THREE.Group | null)[]>([]);
   const hitGroupRefs = useRef<(THREE.Group | null)[]>([]);
   const discRefs = useRef<(THREE.Mesh | null)[]>([]);
   const bookendRef = useRef<THREE.Group | null>(null);
   const animMap = useRef<SleeveAnimMap>(new Map());
   const prevHiddenRef = useRef<IdSet>(new Set());
   const handledDropSeqRef = useRef(0);
+  const itemsRef = useRef(items);
   const onLaunchRef = useRef(p.onLaunch);
   const onDropTargetsRef = useRef(p.onDropTargets);
   const onClearHoverRef = useRef(p.onClearHover);
+  itemsRef.current = items;
   onLaunchRef.current = p.onLaunch;
   onDropTargetsRef.current = p.onDropTargets;
   onClearHoverRef.current = p.onClearHover;
 
   const hiddenSet = useMemo(() => new Set(hiddenSleeveIds ?? []), [hiddenSleeveIds]);
+
+  const measureOrigin = useCallback((i: number): InspectOrigin | undefined => {
+    const item = itemsRef.current[i];
+    const grp = groupRefs.current[i];
+    if (!item || !grp) return undefined;
+    const rect = gl.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return undefined;
+
+    grp.updateWorldMatrix(true, false);
+    camera.updateMatrixWorld();
+
+    if (isH) {
+      TMP_ORIGIN_C.set(W / 2, 0, THICK_H / 2).applyMatrix4(grp.matrixWorld).project(camera);
+      TMP_ORIGIN_E.set(W, 0, THICK_H / 2).applyMatrix4(grp.matrixWorld).project(camera);
+    } else {
+      TMP_ORIGIN_C.set(0, -H / 2, THICK_V / 2).applyMatrix4(grp.matrixWorld).project(camera);
+      TMP_ORIGIN_E.set(W / 2, -H / 2, THICK_V / 2).applyMatrix4(grp.matrixWorld).project(camera);
+    }
+
+    const x = rect.left + (TMP_ORIGIN_C.x * 0.5 + 0.5) * rect.width;
+    const y = rect.top + (-TMP_ORIGIN_C.y * 0.5 + 0.5) * rect.height;
+    const edgeX = rect.left + (TMP_ORIGIN_E.x * 0.5 + 0.5) * rect.width;
+    const sizePx = Math.max(40, Math.abs(edgeX - x) * 2);
+    const rotX = isH ? 0 : (animMap.current.get(item.id)?.rotX ?? REST_RX);
+
+    return { x, y, size: sizePx, rotX };
+  }, [gl, camera, isH]);
+
+  useEffect(() => {
+    if (!originGetterRef) return;
+    originGetterRef.current = (id: string) => {
+      const i = itemsRef.current.findIndex((x) => x.id === id);
+      return i >= 0 ? measureOrigin(i) ?? null : null;
+    };
+    return () => {
+      originGetterRef.current = null;
+    };
+  }, [originGetterRef, measureOrigin]);
+
+  useEffect(() => {
+    invalidate();
+  }, [
+    invalidate,
+    p.open,
+    items,
+    hoverIdx,
+    inspectedId,
+    hideInspected,
+    quietHideId,
+    paused,
+    hiddenSet,
+    activeOnPlatterId,
+    flyingId,
+    p.idx,
+    p.arts,
+  ]);
 
   useEffect(() => {
     if (!isH || !pendingDrop || !pendingDrop.ids.length) return;
@@ -1402,34 +1280,33 @@ function CrateScene(p: {
         const baseX = leftOriginX + i * STEP_H_FLAT;
         let s = map.get(t.id);
         if (!s) {
-          s = { pos: baseX, rotX: 0, rotY: 0, tz: FLAT_REST_Z, discPeek: 0 };
+          s = { pos: baseX, rotX: 0, tz: FLAT_REST_Z, discPeek: 0 };
           map.set(t.id, s);
         }
 
-        if (prevHidden.has(t.id) && !hiddenSet.has(t.id)) s.tz = FLAT_REST_Z + 20;
+        // Only trigger drop-in bounce for newly dropped sleeves from Library, never for Inspect returns
+        if (prevHidden.has(t.id) && !hiddenSet.has(t.id)) s.tz = FLAT_REST_Z + 16;
 
-        const isFlip = flippedId === t.id;
+        const isInspected = inspectedId === t.id;
+        const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected) || quietHideId === t.id;
+
         s.pos += (baseX - s.pos) * k;
-        const targetZ = isFlip ? FLAT_HOVER_Z + 12 : hoverIdx === i ? FLAT_HOVER_Z : FLAT_REST_Z;
+        const targetZ = hoverIdx === i || isInspected ? FLAT_HOVER_Z : FLAT_REST_Z;
         s.tz += (targetZ - s.tz) * k;
-        s.rotY += ((isFlip ? Math.PI : 0) - s.rotY) * k;
 
-        const clearOfNeighbors = s.tz > FLAT_REST_Z + 12 && !isFlip;
-        const targetPeek = hoverIdx === i && clearOfNeighbors ? FLAT_DISC_PEEK : 0;
-        const peekRate = Math.min(1, dt * (hoverIdx === i ? 12 : 20));
+        const clearOfNeighbors = s.tz > FLAT_REST_Z + 8;
+        const targetPeek = (hoverIdx === i || isInspected) && clearOfNeighbors ? FLAT_DISC_PEEK : 0;
+        const peekRate = Math.min(1, dt * (hoverIdx === i || isInspected ? 12 : 20));
         s.discPeek += (targetPeek - s.discPeek) * peekRate;
 
-        const isSleeveHidden = hiddenSet.has(t.id);
         const grp = groupRefs.current[i];
         if (grp) {
           grp.visible = !isSleeveHidden;
           grp.position.set(s.pos, 0, s.tz);
         }
-        const fg = flipRefs.current[i];
-        if (fg) fg.rotation.y = s.rotY;
         const dm = discRefs.current[i];
         if (dm) {
-          dm.visible = !isSleeveHidden && !isFlip;
+          dm.visible = !isSleeveHidden;
           dm.position.x = -2 + s.discPeek;
         }
       }
@@ -1445,7 +1322,7 @@ function CrateScene(p: {
       return;
     }
 
-    // vertical mode
+    // Vertical leaning crate mode
     const origin = size.height / 2 - TOP_PAD;
     const ex = extractRef.current;
     const exIdx = ex ? items.findIndex((t) => t.id === ex.id) : -1;
@@ -1455,24 +1332,23 @@ function CrateScene(p: {
       const t = items[i];
       let s = map.get(t.id);
       if (!s) {
-        s = { pos: origin - i * STEP_V, rotX: Math.PI / 2, rotY: 0, tz: 0, discPeek: -2 };
+        s = { pos: origin - i * STEP_V, rotX: REST_RX, tz: 0, discPeek: -6 };
         map.set(t.id, s);
       }
 
-      const isFlip = flippedId === t.id;
-      const isActiveTarget = (ex && exIdx === i) || hoverIdx === i || isFlip;
+      const isInspected = inspectedId === t.id;
+      const isActiveTarget = (ex && exIdx === i) || hoverIdx === i || isInspected;
       const rate = ex && exIdx === i ? Math.min(1, dt * 20) : k;
-      const targetRx = isActiveTarget ? 0 : Math.PI / 2;
-      const targetTz = isFlip ? 18 : isActiveTarget ? 2 : 0;
-      s.rotX = Math.max(0, Math.min(Math.PI / 2, s.rotX + (targetRx - s.rotX) * rate));
-      s.rotY += ((isFlip && s.rotX < 0.25 ? Math.PI : 0) - s.rotY) * k;
+      const targetRx = isActiveTarget ? 0 : REST_RX;
+      const targetTz = isActiveTarget ? 2 : 0;
+      s.rotX = Math.max(0, Math.min(REST_RX, s.rotX + (targetRx - s.rotX) * rate));
       s.tz += (targetTz - s.tz) * rate;
     }
 
     prevHiddenRef.current = hiddenSet;
 
     let prevPos = 0;
-    let prevRot = Math.PI / 2;
+    let prevRot = REST_RX;
 
     for (let i = 0; i < count; i++) {
       const t = items[i];
@@ -1481,21 +1357,21 @@ function CrateScene(p: {
       let nextPos = basePos;
 
       if (i > 0) {
-        const minSep = Math.max(STEP_V, frontExtentV(prevRot) + backExtentV(s.rotX) + GAP);
-        nextPos = Math.min(basePos, prevPos - minSep);
+        const sep = minSepV(prevRot, s.rotX);
+        nextPos = Math.min(basePos, prevPos - sep);
       }
       s.pos = nextPos;
 
       const isExtractingThis = ex && exIdx === i;
-      const isFlip = flippedId === t.id;
-      const isDiscHidden = t.id === flyingId || t.id === activeOnPlatterId || isFlip;
-      const isSleeveHidden = hiddenSet.has(t.id);
-      const targetPeek = isExtractingThis ? 15 : hoverIdx === i && !isFlip ? 15 : -2;
+      const isInspected = inspectedId === t.id;
+      const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected) || quietHideId === t.id;
+      const isDiscHidden = t.id === flyingId || t.id === activeOnPlatterId || isSleeveHidden;
+      const targetPeek = isExtractingThis ? 15 : hoverIdx === i ? 14 : -6;
       let safePeek = targetPeek;
       if (i > 0) {
-        const gapFromPrev = prevPos - frontExtentV(prevRot) - s.pos;
-        const maxPeek = gapFromPrev - 2;
-        if (safePeek > maxPeek) safePeek = Math.max(-2, maxPeek);
+        const gapFromPrev = prevPos - (prevRot < REST_RX - 0.001 ? H * Math.cos(prevRot) : 0) - s.pos;
+        const maxPeek = prevRot < REST_RX - 0.001 ? gapFromPrev - 2 : 14;
+        if (safePeek > maxPeek) safePeek = Math.max(-6, maxPeek);
       }
       const peekRate = isExtractingThis ? Math.min(1, dt * 20) : k;
       s.discPeek += (safePeek - s.discPeek) * peekRate;
@@ -1506,8 +1382,6 @@ function CrateScene(p: {
         grp.position.set(0, s.pos, s.tz);
         grp.rotation.set(s.rotX, 0, 0);
       }
-      const fg = flipRefs.current[i];
-      if (fg) fg.rotation.y = s.rotY;
       const hit = hitGroupRefs.current[i];
       if (hit) hit.position.y = s.pos;
       const dm = discRefs.current[i];
@@ -1522,9 +1396,10 @@ function CrateScene(p: {
 
     if (bookendRef.current && count > 0) {
       const last = map.get(items[count - 1].id)!;
-      const openFrac = Math.cos(last.rotX);
+      const openFrac = (REST_RX - last.rotX) / REST_RX;
       const bGap = BOOKEND_GAP + (GAP - BOOKEND_GAP) * openFrac;
-      const rearY = last.pos - frontExtentV(last.rotX) - bGap;
+      const lastExtent = H * Math.cos(last.rotX) + (THICK_V / 2) * Math.sin(last.rotX);
+      const rearY = last.pos - lastExtent - bGap;
       bookendRef.current.position.y = rearY - BOOKEND_THICK / 2;
     }
 
@@ -1567,38 +1442,37 @@ function CrateScene(p: {
   return (
     <>
       <BinCrate count={items.length} isH={isH} bookendRef={bookendRef} />
-      {items.map((item, i) => (
-        <Sleeve3D
-          key={item.id}
-          i={i}
-          item={item}
-          isH={isH}
-          isNow={i === p.idx}
-          isHovered={hoverIdx === i}
-          isFlipped={flippedId === item.id}
-          ignorePointer={p.ignorePointer}
-          extractRef={extractRef}
-          liveFrac={p.liveFrac}
-          durText={item.duration ? p.fmt(item.duration) : "--:--"}
-          art={p.arts[item.artKey] ?? null}
-          grooveTex={p.grooveTex}
-          fmt={p.fmt}
-          onGroupRef={(el) => { groupRefs.current[i] = el; }}
-          onFlipRef={(el) => { flipRefs.current[i] = el; }}
-          onHitRef={(el) => { hitGroupRefs.current[i] = el; }}
-          onDiscRef={(el) => { discRefs.current[i] = el; }}
-          getFlipGroup={() => flipRefs.current[i] ?? null}
-          onHover={p.onHover}
-          onToggleFlip={p.onToggleFlip}
-          onClick={(trackIdx) => p.onRequestSelect(i, trackIdx)}
-          onQueueSingle={p.onQueueSingle}
-          onRemove={() => p.onRemove(i)}
-        />
-      ))}
+      {items.map((item, i) => {
+        const isSleeveHidden = hiddenSet.has(item.id) || (hideInspected && inspectedId === item.id) || quietHideId === item.id;
+        const isDiscHidden = isSleeveHidden || (!isH && (item.id === flyingId || item.id === activeOnPlatterId));
+        return (
+          <Sleeve3D
+            key={item.id}
+            i={i}
+            item={item}
+            isH={isH}
+            isNow={i === p.idx}
+            isHovered={hoverIdx === i}
+            isSleeveHidden={isSleeveHidden}
+            isDiscHidden={isDiscHidden}
+            ignorePointer={p.ignorePointer}
+            extractRef={extractRef}
+            inspectedIdRef={inspectedIdRef}
+            liveFrac={p.liveFrac}
+            durText={item.duration ? p.fmt(item.duration) : "--:--"}
+            art={p.arts[item.artKey] ?? null}
+            grooveTex={p.grooveTex}
+            onGroupRef={(el) => { groupRefs.current[i] = el; }}
+            onHitRef={(el) => { hitGroupRefs.current[i] = el; }}
+            onDiscRef={(el) => { discRefs.current[i] = el; }}
+            onHover={p.onHover}
+            onClick={() => p.onInspectSleeve(i, measureOrigin(i))}
+          />
+        );
+      })}
     </>
   );
 }
-
 
 export default function QueueBin(p: Props) {
   const {
@@ -1614,36 +1488,52 @@ export default function QueueBin(p: Props) {
     emptyText = orientation === "horizontal"
       ? "Rail empty — queue an album above to stage discs."
       : "Nothing queued.",
+    inspectedId = null,
+    hideInspected = true,
+    quietHideId = null,
+    paused = false,
     fmt,
   } = p;
 
   const isH = orientation === "horizontal";
 
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const [flippedId, setFlippedId] = useState<string | null>(null);
   const wellRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef(0);
   const lenRef = useRef(items.length);
   const ignorePointer = useRef(false);
   const extractRef = useRef<ExtractState | null>(null);
+  const inspectedIdRef = useRef<string | null>(inspectedId);
   const lastMouse = useRef<{ x: number; y: number } | null>(null);
   const wheelAccum = useRef(0);
+  const handledExtractSeq = useRef(0);
   const grooveTex = useMemo(makeGrooveTex, []);
 
   lenRef.current = items.length;
+  inspectedIdRef.current = inspectedId;
   const safeHover = hoverIdx !== null && hoverIdx < items.length ? hoverIdx : null;
 
   useEffect(() => () => grooveTex.dispose(), [grooveTex]);
 
+  // Allow Play action inside Inspect view to trigger the crate-to-platter disc flight
   useEffect(() => {
-    if (flippedId && !items.some((x) => x.id === flippedId)) setFlippedId(null);
-  }, [items, flippedId]);
+    if (isH || !p.extractReq || handledExtractSeq.current === p.extractReq.seq) return;
+    handledExtractSeq.current = p.extractReq.seq;
+    const targetIdx = items.findIndex((x) => x.id === p.extractReq!.id);
+    if (targetIdx < 0) return;
+    if (!p.onLaunch || !open || prefersReducedMotion()) {
+      p.onJump?.(targetIdx);
+      return;
+    }
+    setHoverIdx(targetIdx);
+    extractRef.current = { id: p.extractReq.id, elapsed: 0, fired: false };
+  }, [isH, p.extractReq, items, open, p.onLaunch, p.onJump]);
 
   useEffect(() => {
     const el = wellRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if (!lenRef.current || extractRef.current) return;
+      if (!lenRef.current || extractRef.current || inspectedIdRef.current) return;
       if (isH) {
         const unitPx = Math.max(0.2, el.clientHeight / H_WORLD_H);
         const worldW = el.clientWidth / unitPx;
@@ -1674,21 +1564,8 @@ export default function QueueBin(p: Props) {
     return () => el.removeEventListener("wheel", onWheel);
   }, [isH]);
 
-  // Press F while hovering a multi-track sleeve to flip it to the liner card tracklist
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT") return;
-      if (e.key.toLowerCase() !== "f" || !open || safeHover === null) return;
-      const it = items[safeHover];
-      if (it && it.tracks.length > 1) {
-        setFlippedId((cur) => (cur === it.id ? null : it.id));
-      }
-    };
-    addEventListener("keydown", onKey);
-    return () => removeEventListener("keydown", onKey);
-  }, [open, safeHover, items]);
-
-  useEffect(() => {
+    if (inspectedIdRef.current) return;
     const el = wellRef.current;
     if (!el) return;
 
@@ -1702,16 +1579,16 @@ export default function QueueBin(p: Props) {
 
     const viewSpan = el.clientHeight;
     if (safeHover === null) {
-      const contentSpan = TOP_PAD + Math.max(0, items.length - 1) * STEP_V + THICK_V / 2 + BOOKEND_GAP + BOOKEND_THICK + 40;
+      const contentSpan = TOP_PAD + Math.max(0, items.length - 1) * STEP_V + REST_DEPTH_Y + BOOKEND_GAP + BOOKEND_THICK + 40;
       const maxScroll = Math.max(0, contentSpan - viewSpan);
       if (scrollRef.current > maxScroll) scrollRef.current = maxScroll;
       return;
     }
 
-    const contentSpan = TOP_PAD + Math.max(0, items.length - 1) * STEP_V + H + GAP + BOOKEND_THICK + 28;
+    const contentSpan = TOP_PAD + Math.max(0, items.length - 1) * STEP_V + H + GAP + BOOKEND_GAP + BOOKEND_THICK + 28;
     const maxScroll = Math.max(0, contentSpan - viewSpan);
     const slotStart = safeHover === 0 ? 0 : Math.max(0, TOP_PAD + safeHover * STEP_V - 22);
-    const slotEnd = TOP_PAD + safeHover * STEP_V + H + GAP + BOOKEND_THICK + 20;
+    const slotEnd = TOP_PAD + safeHover * STEP_V + H + GAP + BOOKEND_GAP + BOOKEND_THICK + 20;
     let next = scrollRef.current;
     if (slotStart < next) next = slotStart;
     else if (slotEnd > next + viewSpan) next = slotEnd - viewSpan;
@@ -1719,7 +1596,7 @@ export default function QueueBin(p: Props) {
   }, [safeHover, items.length, isH]);
 
   const handleWellPointerMove = (e: React.PointerEvent) => {
-    if (isH) return;
+    if (isH || inspectedIdRef.current) return;
     const prev = lastMouse.current;
     if (!prev) {
       lastMouse.current = { x: e.clientX, y: e.clientY };
@@ -1729,23 +1606,6 @@ export default function QueueBin(p: Props) {
       ignorePointer.current = false;
       lastMouse.current = { x: e.clientX, y: e.clientY };
     }
-  };
-
-  const handleToggleFlip = (id: string) => {
-    setFlippedId((cur) => (cur === id ? null : id));
-  };
-
-  const handleRequestSelect = (i: number, trackIdx?: number) => {
-    const it = items[i];
-    if (!it) return;
-    setFlippedId(null);
-    if (isH || i === idx || !p.onLaunch || !open || prefersReducedMotion()) {
-      p.onJump(i, trackIdx);
-      return;
-    }
-    setHoverIdx(i);
-    extractRef.current = { id: it.id, elapsed: 0, fired: false };
-    p.onExtractStart?.(i, trackIdx);
   };
 
   const totalSecs = items.reduce((sum, it) => sum + (it.duration || 0), 0);
@@ -1774,27 +1634,24 @@ export default function QueueBin(p: Props) {
 
       <div
         ref={wellRef}
-        className={"bin-well" + (safeHover !== null ? " hovering" : "")}
+        className={"bin-well" + (safeHover !== null && !inspectedId ? " hovering" : "")}
         onPointerMove={handleWellPointerMove}
         onMouseLeave={() => {
           ignorePointer.current = false;
           lastMouse.current = null;
           wheelAccum.current = 0;
-          if (!extractRef.current && !flippedId) setHoverIdx(null);
+          if (!extractRef.current && !inspectedIdRef.current) setHoverIdx(null);
         }}
       >
         {showCanvas && (
           <Canvas
             flat
-            shadows
+            shadows="percentage"
             dpr={[1, 2]}
-            frameloop={open ? "always" : "demand"}
+            frameloop={open && !paused ? "always" : "demand"}
             camera={{ fov: isH ? 3 : FOV, near: 10, far: 12000 }}
             onPointerMissed={() => {
-              if (!extractRef.current) {
-                setHoverIdx(null);
-                setFlippedId(null);
-              }
+              if (!extractRef.current && !inspectedIdRef.current) setHoverIdx(null);
             }}
           >
             <color attach="background" args={["#cac9c3"]} />
@@ -1805,15 +1662,20 @@ export default function QueueBin(p: Props) {
               hoverIdx={safeHover}
               ignorePointer={ignorePointer}
               extractRef={extractRef}
+              inspectedIdRef={inspectedIdRef}
               onClear={() => setHoverIdx(null)}
             />
             <ambientLight intensity={1.45} />
             <CrateScene
+              open={open}
               items={items}
               idx={idx}
               isH={isH}
               hoverIdx={safeHover}
-              flippedId={flippedId}
+              inspectedId={inspectedId}
+              hideInspected={hideInspected}
+              quietHideId={quietHideId}
+              paused={paused}
               activeOnPlatterId={p.activeOnPlatterId ?? null}
               flyingId={p.flyingId ?? null}
               hiddenSleeveIds={p.hiddenSleeveIds}
@@ -1823,21 +1685,15 @@ export default function QueueBin(p: Props) {
               liveFrac={liveFrac}
               ignorePointer={ignorePointer}
               extractRef={extractRef}
+              inspectedIdRef={inspectedIdRef}
+              originGetterRef={p.originGetterRef}
               grooveTex={grooveTex}
               fmt={fmt}
               onHover={setHoverIdx}
               onClearHover={() => setHoverIdx(null)}
-              onToggleFlip={handleToggleFlip}
-              onRequestSelect={handleRequestSelect}
-              onQueueSingle={p.onQueueSingle}
+              onInspectSleeve={(i, origin) => p.onInspect?.(i, origin)}
               onLaunch={p.onLaunch}
               onDropTargets={p.onDropTargets}
-              onRemove={(i) => {
-                if (extractRef.current?.id === items[i]?.id) extractRef.current = null;
-                if (flippedId === items[i]?.id) setFlippedId(null);
-                p.onRemove(i);
-                if (safeHover === i) setHoverIdx(null);
-              }}
             />
           </Canvas>
         )}

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import QueueBin from "./queue";
-import type { DropTarget, PendingDrop, QueueSleeve, QueueTrack } from "./queue";
+import type { DropTarget, OriginGetter, PendingDrop, QueueSleeve, QueueTrack } from "./queue";
+import { registerImage } from "./Inspect";
+import type { InspectOrigin } from "./Inspect";
 import "./Library.css";
 
 export type LibraryTrack = {
@@ -20,6 +22,7 @@ export type LibraryTrack = {
 
 export type AlbumGroup = { name: string; tracks: LibraryTrack[] };
 export type RepeatMode = "off" | "all" | "one";
+export type QueueLaunch = { seq: number; albumName: string; ids: string[] };
 
 type FlyCard = {
   key: string;
@@ -59,17 +62,27 @@ type Props = {
   arts: Record<string, string>;
   query: string;
   activeAlbumName: string | null;
+  inspectedAlbumName?: string | null;
+  inspectedQueueId?: string | null;
+  hideInspected?: boolean;
+  quietHideQueueId?: string | null;
+  paused?: boolean;
+  albumOriginGetterRef?: React.MutableRefObject<OriginGetter | null>;
+  queueOriginGetterRef?: React.MutableRefObject<OriginGetter | null>;
+  queueLaunch?: QueueLaunch | null;
   fmt: (s: number) => string;
   onQueryChange: (q: string) => void;
   onBack: () => void;
   onLoadFolder: () => void;
-  onStartAlbum: (a: AlbumGroup) => void;
-  onPlayAlbumNext: (a: AlbumGroup) => string[];
-  onAddAlbum: (a: AlbumGroup) => string[];
-  onQueueSingle: (track: QueueTrack, artKey: string) => void;
-  onJump: (i: number, trackIdx?: number) => void;
-  onRemove: (i: number) => void;
-  onReorder: (from: number, to: number) => void;
+  onInspectAlbum?: (a: AlbumGroup, origin?: InspectOrigin) => void;
+  onInspectQueue?: (i: number, origin?: InspectOrigin) => void;
+  onStartAlbum?: (a: AlbumGroup) => void;
+  onPlayAlbumNext?: (a: AlbumGroup) => string[];
+  onAddAlbum?: (a: AlbumGroup) => string[];
+  onQueueSingle?: (track: QueueTrack, artKey: string) => void;
+  onJump?: (i: number, trackIdx?: number) => void;
+  onRemove?: (i: number) => void;
+  onReorder?: (from: number, to: number) => void;
   onShuffle: () => void;
   onCycleRepeat: () => void;
   onClear: () => void;
@@ -192,7 +205,28 @@ function FlySleeve({
 }
 
 export default function Library(p: Props) {
-  const { active, libCount, albums, queueItems, idx, playing, repeat, liveFrac, arts, query, activeAlbumName, fmt } = p;
+  const {
+    active,
+    libCount,
+    albums,
+    queueItems,
+    idx,
+    playing,
+    repeat,
+    liveFrac,
+    arts,
+    query,
+    activeAlbumName,
+    inspectedAlbumName = null,
+    inspectedQueueId = null,
+    hideInspected = true,
+    quietHideQueueId = null,
+    paused = false,
+    albumOriginGetterRef,
+    queueOriginGetterRef,
+    queueLaunch,
+    fmt,
+  } = p;
 
   const [flyCards, setFlyCards] = useState<FlyCard[]>([]);
   const [hiddenIds, setHiddenIds] = useState<string[]>([]);
@@ -204,7 +238,7 @@ export default function Library(p: Props) {
   const rackThumbRef = useRef<HTMLDivElement>(null);
   const coverRefs = useRef<CoverRefMap>(new Map());
   const originsRef = useRef<LaunchOriginMap>(new Map());
-  const dropSeqRef = useRef(0);
+  const handledQueueSeqRef = useRef(0);
   const flySeqRef = useRef(0);
 
   const syncRackThumb = () => {
@@ -225,6 +259,27 @@ export default function Library(p: Props) {
     thumb.style.width = `${thumbW}px`;
     thumb.style.transform = `translate3d(${ratio * (rulerW - thumbW)}px, 0, 0)`;
   };
+
+  // Live rack cover coordinates so Inspect's return flight lands cleanly back in the slot
+  useEffect(() => {
+    if (!albumOriginGetterRef) return;
+    albumOriginGetterRef.current = (albumName: string) => {
+      const el = coverRefs.current.get(albumName);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      if (r.right < -20 || r.left > window.innerWidth + 20) return null;
+      return {
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        size: r.width,
+        rotX: 0,
+      };
+    };
+    return () => {
+      albumOriginGetterRef.current = null;
+    };
+  }, [albumOriginGetterRef]);
 
   useEffect(() => {
     if (!active) {
@@ -284,22 +339,26 @@ export default function Library(p: Props) {
     setFlyCards((prev) => [...prev, ...newCards]);
   }, []);
 
-  const launchAlbumAction = (a: AlbumGroup, mode: "end" | "next") => {
-    const coverEl = coverRefs.current.get(a.name);
-    const rect = coverEl?.getBoundingClientRect() ?? null;
-    const ids = mode === "next" ? p.onPlayAlbumNext(a) : p.onAddAlbum(a);
-    if (!ids.length || !rect || prefersReducedMotion() || !active) return;
+  // Launch the flying sleeve card when an album is queued from inside Inspect
+  useEffect(() => {
+    if (!active || !queueLaunch || !queueLaunch.ids.length) return;
+    if (handledQueueSeqRef.current === queueLaunch.seq) return;
+    handledQueueSeqRef.current = queueLaunch.seq;
 
-    const seq = ++dropSeqRef.current;
-    originsRef.current.set(seq, {
+    const album = albums.find((a) => a.name === queueLaunch.albumName);
+    const rect = coverRefs.current.get(queueLaunch.albumName)?.getBoundingClientRect() ?? null;
+    if (!album || !rect || rect.right < 0 || rect.left > window.innerWidth || prefersReducedMotion()) return;
+
+    const artKey = album.tracks.find((t) => arts[t.key])?.key ?? album.tracks[0]?.key;
+    originsRef.current.set(queueLaunch.seq, {
       rect,
-      art: arts[a.tracks[0]?.key] ?? null,
-      title: a.name,
-      ids,
+      art: artKey ? arts[artKey] ?? null : null,
+      title: album.name,
+      ids: queueLaunch.ids,
     });
-    setHiddenIds((prev) => [...new Set([...prev, ...ids])]);
-    setPendingDrop({ seq, ids });
-  };
+    setHiddenIds((prev) => [...new Set([...prev, ...queueLaunch.ids])]);
+    setPendingDrop({ seq: queueLaunch.seq, ids: queueLaunch.ids });
+  }, [active, queueLaunch, albums, arts]);
 
   const handleFlyLand = useCallback((key: string, itemId: string) => {
     setFlyCards((prev) => prev.filter((c) => c.key !== key));
@@ -345,9 +404,11 @@ export default function Library(p: Props) {
           }}
         >
           {albums.map((a, i) => {
-            const img = arts[a.tracks[0]?.key];
+            const artKey = a.tracks.find((t) => arts[t.key])?.key ?? a.tracks[0]?.key;
+            const img = artKey ? arts[artKey] : undefined;
             const albumDur = a.tracks.reduce((sum, t) => sum + (t.duration || 0), 0);
             const isPlayingAlbum = activeAlbumName === a.name;
+            const isInspectedAlbum = inspectedAlbumName === a.name;
 
             return (
               <div
@@ -355,8 +416,14 @@ export default function Library(p: Props) {
                 key={a.name}
                 style={{ ["--i" as string]: Math.min(i, 8) }}
               >
-                <div className="sleeve-body">
-                  <div className="sleeve-media">
+                <div
+                  className="sleeve-body"
+                  style={isInspectedAlbum ? { pointerEvents: "none" } : undefined}
+                >
+                  <div
+                    className="sleeve-media"
+                    style={isInspectedAlbum && hideInspected ? { visibility: "hidden" } : undefined}
+                  >
                     <div className="sleeve-vinyl" aria-hidden="true">
                       <i className="vinyl-label" />
                     </div>
@@ -366,10 +433,34 @@ export default function Library(p: Props) {
                         else coverRefs.current.delete(a.name);
                       }}
                       className={"cover" + (img ? "" : " blank")}
-                      onClick={() => p.onStartAlbum(a)}
-                      title={`Play ${a.name}`}
+                      onClick={(e) => {
+                        if (img) registerImage(img, e.currentTarget.querySelector("img"));
+                        const r = e.currentTarget.getBoundingClientRect();
+                        const origin: InspectOrigin | undefined =
+                          r.width > 0
+                            ? {
+                                x: r.left + r.width / 2,
+                                y: r.top + r.height / 2,
+                                size: r.width,
+                                rotX: 0,
+                              }
+                            : undefined;
+                        p.onInspectAlbum?.(a, origin);
+                      }}
+                      title={`Inspect ${a.name}`}
                     >
-                      {img ? <img src={img} alt="" /> : <span>{a.name}</span>}
+                      {img ? (
+                        <img
+                          src={img}
+                          alt=""
+                          ref={(el) => {
+                            if (el && el.complete && el.naturalWidth > 0) registerImage(img, el);
+                          }}
+                          onLoad={(e) => registerImage(img, e.currentTarget)}
+                        />
+                      ) : (
+                        <span>{a.name}</span>
+                      )}
                     </button>
                   </div>
 
@@ -383,10 +474,6 @@ export default function Library(p: Props) {
                       {albumDur ? ` · ${fmt(albumDur)}` : ""}
                       {isPlayingAlbum && <em className="now-tag">{playing ? "ON DECK" : "CUE"}</em>}
                     </i>
-                    <div className="cap-acts">
-                      <button className="qbtn" onClick={() => launchAlbumAction(a, "next")}>Play next</button>
-                      <button className="qbtn qbtn-queue" onClick={() => launchAlbumAction(a, "end")}>+ Queue</button>
-                    </div>
                   </div>
                 </div>
               </div>
@@ -413,6 +500,7 @@ export default function Library(p: Props) {
       <section className="lib-queue">
         <QueueBin
           open={active}
+          paused={paused}
           orientation="horizontal"
           variant="embedded"
           title="Queue Rail"
@@ -421,10 +509,15 @@ export default function Library(p: Props) {
           arts={arts}
           repeat={repeat}
           liveFrac={liveFrac}
+          inspectedId={inspectedQueueId}
+          hideInspected={hideInspected}
+          quietHideId={hideInspected ? quietHideQueueId : null}
+          originGetterRef={queueOriginGetterRef}
           hiddenSleeveIds={hiddenIds}
           pendingDrop={pendingDrop}
           onDropTargets={handleDropTargets}
           fmt={fmt}
+          onInspect={p.onInspectQueue}
           onJump={p.onJump}
           onQueueSingle={p.onQueueSingle}
           onRemove={p.onRemove}

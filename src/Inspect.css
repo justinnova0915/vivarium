@@ -1,0 +1,276 @@
+/* Persistent overlay — hidden with visibility + pointer-events when closed so WebGL stays warm */
+.insp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+  visibility: hidden;
+}
+.insp-overlay.live {
+  pointer-events: auto;
+  visibility: visible;
+}
+.insp-overlay.closing {
+  pointer-events: none;
+  visibility: visible;
+}
+
+/* Dedicated opacity layer behind the WebGL canvas (never animate background-color on canvas parent) */
+.insp-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: #e8e7e3;
+  opacity: 0;
+  pointer-events: none;
+  will-change: opacity;
+}
+
+.insp-frame {
+  position: fixed;
+  inset: 16px;
+  border: 1px solid rgba(23, 23, 22, 0.16);
+  pointer-events: none;
+}
+.insp-crosshair {
+  position: fixed;
+  inset: 16px;
+  pointer-events: none;
+  background:
+    linear-gradient(rgba(23, 23, 22, 0.08), rgba(23, 23, 22, 0.08)) 0 50% / 100% 1px no-repeat,
+    linear-gradient(rgba(23, 23, 22, 0.08), rgba(23, 23, 22, 0.08)) 50% 0 / 1px 100% no-repeat;
+}
+
+.insp-canvas-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 41;
+  touch-action: none;
+}
+
+/* Top chrome — fully isolated from App.css .btn rules */
+.insp-top {
+  position: fixed;
+  top: 32px;
+  left: 40px;
+  right: 40px;
+  z-index: 43;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+  opacity: 0;
+  will-change: opacity;
+}
+
+.insp-close {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 12px;
+  background: var(--well, #dcdbd6);
+  color: var(--ink, #171716);
+  border: 1px solid rgba(23, 23, 22, 0.24);
+  border-radius: 0;
+  font: 700 10px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow: 2px 2px 0 rgba(23, 23, 22, 0.18);
+  transition: background 0.1s, border-color 0.1s, transform 0.06s, box-shadow 0.06s;
+}
+.insp-close:hover {
+  background: #ecebe6;
+  border-color: var(--ink, #171716);
+}
+.insp-close:active {
+  transform: translate(2px, 2px);
+  box-shadow: none;
+}
+.insp-close kbd {
+  font: 600 9px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  opacity: 0.45;
+  padding-right: 8px;
+  border-right: 1px solid rgba(23, 23, 22, 0.18);
+}
+
+/* Bottom inspection dock */
+.insp-dock {
+  position: fixed;
+  left: 40px;
+  right: 40px;
+  bottom: 34px;
+  z-index: 43;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  pointer-events: none;
+  opacity: 0;
+  will-change: opacity, transform;
+}
+
+.insp-info {
+  min-width: 0;
+  max-width: 46vw;
+}
+.insp-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink, #171716);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.insp-sub {
+  margin: 3px 0 0;
+  font-size: 11px;
+  color: rgba(23, 23, 22, 0.58);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.insp-bar {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+.insp-overlay.closing .insp-close,
+.insp-overlay.closing .insp-bar {
+  pointer-events: none;
+}
+
+.insp-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  background: var(--well, #dcdbd6);
+  color: var(--ink, #171716);
+  border: 1px solid rgba(23, 23, 22, 0.24);
+  border-radius: 0;
+  font: 700 10px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 2px 2px 0 rgba(23, 23, 22, 0.16);
+  transition: background 0.1s, border-color 0.1s, color 0.1s, transform 0.06s, box-shadow 0.06s;
+}
+.insp-btn:hover {
+  background: #ecebe6;
+  border-color: var(--ink, #171716);
+}
+.insp-btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: none;
+}
+.insp-btn:focus-visible,
+.insp-close:focus-visible {
+  outline: 2px solid var(--accent, #ff4f1f);
+  outline-offset: 2px;
+}
+
+.insp-btn-play {
+  min-width: 82px;
+  background: var(--accent, #ff4f1f);
+  color: var(--ink, #171716);
+  border-color: #b83714;
+  box-shadow: 2px 2px 0 #b83714;
+}
+.insp-btn-play:hover {
+  background: #ff5b2e;
+  border-color: #171716;
+}
+.insp-btn-play:active {
+  background: #e8461a;
+  box-shadow: none;
+}
+
+.insp-btn-danger:hover {
+  background: var(--ink, #171716);
+  color: var(--plate, #e8e7e3);
+  border-color: var(--ink, #171716);
+}
+
+.insp-btn-on {
+  background: var(--ink, #171716);
+  color: var(--plate, #e8e7e3);
+  border-color: var(--ink, #171716);
+}
+.insp-btn-on:hover {
+  background: #2b2b29;
+  color: var(--plate, #e8e7e3);
+}
+
+.insp-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid rgba(23, 23, 22, 0.2);
+  background: transparent;
+  color: rgba(23, 23, 22, 0.68);
+  font: 700 10px/1 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.insp-status i {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  background: var(--accent, #ff4f1f);
+}
+
+.insp-div {
+  width: 1px;
+  height: 20px;
+  margin: 0 2px;
+  background: rgba(23, 23, 22, 0.18);
+}
+
+.insp-stamp {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 42;
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(23, 23, 22, 0.36);
+  pointer-events: none;
+  white-space: nowrap;
+  opacity: 0;
+  will-change: opacity;
+}
+
+@media (max-width: 920px) {
+  .insp-dock {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+    bottom: 42px;
+  }
+  .insp-info {
+    max-width: 90vw;
+  }
+  .insp-bar {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}

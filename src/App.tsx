@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Scene, { platterRadius } from "./Scene";
 import type { Spin } from "./Scene";
 import QueueBin from "./queue";
-import type { DiscLaunch, QueueSleeve, QueueTrack } from "./queue";
+import type { DiscLaunch, ExtractRequest, OriginGetter, QueueSleeve, QueueTrack } from "./queue";
 import Library from "./Library";
-import type { AlbumGroup, LibraryTrack, RepeatMode } from "./Library";
+import type { AlbumGroup, LibraryTrack, QueueLaunch, RepeatMode } from "./Library";
+import Inspect from "./Inspect";
+import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./Inspect";
 import { parseName } from "./parse";
 import { AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, pickFolder, scan } from "./tauri";
 import type { RawTrack } from "./tauri";
@@ -17,6 +19,10 @@ type Graph = { ctx: AudioContext; an: AnalyserNode; anL: AnalyserNode; anR: Anal
 type QueueItem =
   | { kind: "release"; id: string; name: string; tracks: Track[]; artKey: string }
   | { kind: "single"; id: string; name: string; tracks: [Track]; artKey: string };
+
+type InspectedTarget =
+  | { source: "library"; albumName: string; origin?: InspectOrigin }
+  | { source: "queue"; id: string; origin?: InspectOrigin };
 
 type Transfer = {
   id: number;
@@ -48,6 +54,10 @@ const fmt = (s: number) => {
 };
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
 const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const prefersReducedMotion = () =>
+  typeof window !== "undefined" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const releaseId = (a: AlbumGroup) => `rel:${a.name}:${a.tracks[0]?.key ?? ""}`;
 
 function drawArcText(g: CanvasRenderingContext2D, text: string, cx: number, cy: number, r: number, mid: number, bottom: boolean) {
   let chars = [...text];
@@ -303,7 +313,6 @@ function FlyingDisc({
   );
 }
 
-
 function Cell({ ch, delay }: { ch: string; delay: number }) {
   const [shown, setShown] = useState(ch);
   const [k, setK] = useState(0);
@@ -327,6 +336,7 @@ function Cell({ ch, delay }: { ch: string; delay: number }) {
     <span className={"cell" + (shown === " " ? " blank" : "")}><b key={k}>{shown}</b></span>
   );
 }
+
 function Flap({ text, base = 0, min = 5 }: { text: string; base?: number; min?: number }) {
   const t = (text.length > FLAP_MAX ? text.slice(0, FLAP_MAX - 1) + "…" : text).toUpperCase();
   const len = Math.max(min, [...t].length);
@@ -337,7 +347,6 @@ function Flap({ text, base = 0, min = 5 }: { text: string; base?: number; min?: 
     </div>
   );
 }
-
 
 function Instruments(p: {
   audio: HTMLAudioElement;
@@ -540,7 +549,6 @@ function Instruments(p: {
   );
 }
 
-
 export default function App() {
   const [lib, setLib] = useState<Track[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -563,6 +571,11 @@ export default function App() {
   const [sceneHoldNull, setSceneHoldNull] = useState(false);
   const [pendingItemId, setPendingItemId] = useState<string | null>(null);
   const [instantSeatKey, setInstantSeatKey] = useState<string | null>(null);
+  const [inspected, setInspected] = useState<InspectedTarget | null>(null);
+  const [inspectPhase, setInspectPhase] = useState<InspectPhase>("closed");
+  const [sourceHidden, setSourceHidden] = useState(false);
+  const [extractReq, setExtractReq] = useState<ExtractRequest | null>(null);
+  const [queueLaunch, setQueueLaunch] = useState<QueueLaunch | null>(null);
 
   const audio = useMemo(() => new Audio(), []);
   const graph = useRef<Graph | null>(null);
@@ -581,10 +594,17 @@ export default function App() {
   const curItemRef = useRef<QueueItem | undefined>(undefined);
   const curTrackRef = useRef<Track | undefined>(undefined);
   const queueRef = useRef<QueueItem[]>([]);
+  const viewRef = useRef<"listen" | "library">(view);
+  const inspectedRef = useRef<InspectedTarget | null>(null);
+  const trayOriginGetterRef = useRef<OriginGetter | null>(null);
+  const railOriginGetterRef = useRef<OriginGetter | null>(null);
+  const albumOriginGetterRef = useRef<OriginGetter | null>(null);
   const pendingTrackIdxRef = useRef<number>(0);
   const pendingSeekSecRef = useRef<number | null>(null);
   const transferRef = useRef<Transfer | null>(null);
   const transferSeq = useRef(0);
+  const extractSeqRef = useRef(0);
+  const queueLaunchSeqRef = useRef(0);
   const landFallbackTimer = useRef(0);
   const fadeRemoveTimer = useRef(0);
   const finishFadeRef = useRef(() => {});
@@ -595,10 +615,13 @@ export default function App() {
   curItemRef.current = curItem;
   curTrackRef.current = cur;
   queueRef.current = queue;
+  viewRef.current = view;
+  inspectedRef.current = inspected;
   transferRef.current = transfer;
 
   const R = platterRadius(win.w, win.h);
   const scale = Math.max(0.9, Math.min(1.7, Math.min(win.w, win.h) / 820));
+  const bgPaused = inspectPhase === "idle";
 
   const info = (t: Track) => {
     const m = metaRef.current[t.key] || {};
@@ -985,13 +1008,13 @@ export default function App() {
 
   const makeReleaseItem = (a: AlbumGroup): QueueItem => ({
     kind: "release",
-    id: `rel:${a.name}:${a.tracks[0]?.key ?? ""}`,
+    id: releaseId(a),
     name: a.name,
     tracks: a.tracks,
     artKey: a.tracks[0]?.key ?? "",
   });
 
-  const startAlbum = (a: AlbumGroup) => {
+  const startAlbum = (a: AlbumGroup, startTrackIdx = 0) => {
     cancelTransfer();
     ensureGraph();
     wantPlay.current = true;
@@ -1000,11 +1023,12 @@ export default function App() {
     queueRef.current = [item];
     setQueue([item]);
     setIdx(0);
-    setTrackIdx(0);
+    setTrackIdx(Math.max(0, Math.min(a.tracks.length - 1, startTrackIdx)));
     setNonce((n) => n + 1);
     setPlaying(true);
     setView("listen");
   };
+
   const ingest = (raws: RawTrack[]) => {
     const rs = [...raws].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
     const tracks: Track[] = rs.map((r, i) => {
@@ -1020,6 +1044,9 @@ export default function App() {
     triedOnline.current.clear();
     artsRef.current = {};
     setArts({});
+    setSourceHidden(false);
+    setInspected(null);
+    setInspectPhase("closed");
     setLib(tracks);
 
     const groups = new Map<string, Track[]>();
@@ -1123,7 +1150,7 @@ export default function App() {
     setNote(`Playing next: ${a.name}.`);
     return [item.id];
   };
-  const queueSingle = (tr: QueueTrack, artKey: string) => {
+  const queueSingle = (tr: QueueTrack | InspectTrack, artKey: string, mode: "end" | "next" = "end") => {
     const fullTrack = lib.find((t) => t.id === tr.id);
     if (!fullTrack) return;
     const singleItem: QueueItem = {
@@ -1133,10 +1160,13 @@ export default function App() {
       tracks: [fullTrack],
       artKey,
     };
-    const nextQ = [...queueRef.current, singleItem];
+    const qs = queueRef.current;
+    const nextQ = mode === "next" && qs.length
+      ? [...qs.slice(0, idx + 1), singleItem, ...qs.slice(idx + 1)]
+      : [...qs, singleItem];
     queueRef.current = nextQ;
     setQueue(nextQ);
-    setNote(`Queued cut: ${singleItem.name}.`);
+    setNote(mode === "next" ? `Playing next: ${singleItem.name}.` : `Queued cut: ${singleItem.name}.`);
   };
   const shuffleUpcoming = () => {
     const qs = queueRef.current;
@@ -1162,13 +1192,170 @@ export default function App() {
   };
   const cycleRepeat = () => setRepeat((r) => (r === "off" ? "all" : r === "all" ? "one" : "off"));
 
+  const openInspectAlbum = (a: AlbumGroup, origin?: InspectOrigin) => {
+    if (a.tracks[0]) ensureArt(a.tracks[0], true);
+    setInspected({ source: "library", albumName: a.name, origin });
+  };
+  const openInspectQueue = (i: number, origin?: InspectOrigin) => {
+    const it = queueRef.current[i];
+    if (!it) return;
+    if (it.tracks[0]) ensureArt(it.tracks[0], true);
+    setInspected({ source: "queue", id: it.id, origin });
+  };
+
+  const handleInspectPhaseChange = useCallback((phase: InspectPhase) => {
+    setInspectPhase(phase);
+  }, []);
+
+  const handleInspectSourceHidden = useCallback((hidden: boolean) => {
+    setSourceHidden(hidden);
+  }, []);
+
+  const handleInspectClose = useCallback(() => {
+    setSourceHidden(false);
+    setInspected(null);
+    setInspectPhase("closed");
+  }, []);
+
+  const getInspectOrigin = useCallback((): InspectOrigin | null => {
+    const target = inspectedRef.current;
+    if (!target) return null;
+    if (target.source === "library") {
+      return albumOriginGetterRef.current?.(target.albumName) ?? target.origin ?? null;
+    }
+    const getter = viewRef.current === "library" ? railOriginGetterRef.current : trayOriginGetterRef.current;
+    return getter?.(target.id) ?? target.origin ?? null;
+  }, []);
+
+  const inspectedAlbum = useMemo(
+    () => (inspected?.source === "library" ? albums.find((a) => a.name === inspected.albumName) ?? null : null),
+    [inspected, albums]
+  );
+  const inspectedReleaseId = useMemo(
+    () => (inspected?.source === "library" && inspectedAlbum ? releaseId(inspectedAlbum) : null),
+    [inspected, inspectedAlbum]
+  );
+  const inspectedQueueIdx = useMemo(
+    () => (inspected?.source === "queue" ? queue.findIndex((x) => x.id === inspected.id) : -1),
+    [inspected, queue]
+  );
+  const inspectedQueueItem = inspectedQueueIdx >= 0 ? queue[inspectedQueueIdx] : null;
+
+  const inspectItem = useMemo<InspectItem | null>(() => {
+    if (!inspected) return null;
+    if (inspected.source === "library") {
+      if (!inspectedAlbum) return null;
+      const artKey = inspectedAlbum.tracks.find((t) => arts[t.key])?.key ?? inspectedAlbum.tracks[0]?.key ?? "";
+      const relId = releaseId(inspectedAlbum);
+      return {
+        source: "library",
+        title: inspectedAlbum.name,
+        artist: inspectedAlbum.tracks[0] ? info(inspectedAlbum.tracks[0]).artist : "",
+        kind: inspectedAlbum.tracks.length === 1 ? "single" : "release",
+        duration: inspectedAlbum.tracks.reduce((sum, t) => sum + (t.duration || 0), 0),
+        art: artKey ? arts[artKey] ?? null : null,
+        tracks: inspectedAlbum.tracks.map((t) => {
+          const ti = info(t);
+          return { id: t.id, key: t.key, title: ti.title, artist: ti.artist, duration: t.duration };
+        }),
+        isCurrent: curItem?.id === relId,
+        activeTrackIdx: curItem?.id === relId ? safeTrackIdx : undefined,
+        inQueue: queue.some((x) => x.id === relId),
+      };
+    }
+    if (!inspectedQueueItem) return null;
+    const artKey = arts[inspectedQueueItem.artKey]
+      ? inspectedQueueItem.artKey
+      : inspectedQueueItem.tracks.find((t) => arts[t.key])?.key ?? inspectedQueueItem.artKey;
+    return {
+      source: "queue",
+      title: inspectedQueueItem.name,
+      artist: inspectedQueueItem.tracks[0] ? info(inspectedQueueItem.tracks[0]).artist : "",
+      kind: inspectedQueueItem.kind,
+      duration: inspectedQueueItem.tracks.reduce((sum, t) => sum + (t.duration || 0), 0),
+      art: artKey ? arts[artKey] ?? null : null,
+      tracks: inspectedQueueItem.tracks.map((t) => {
+        const ti = info(t);
+        return { id: t.id, key: t.key, title: ti.title, artist: ti.artist, duration: t.duration };
+      }),
+      isCurrent: inspectedQueueIdx === idx,
+      activeTrackIdx: inspectedQueueIdx === idx ? safeTrackIdx : undefined,
+      inQueue: true,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inspected, inspectedAlbum, inspectedQueueItem, inspectedQueueIdx, queue, idx, safeTrackIdx, curItem?.id, arts, meta]);
+
+  const handleInspectPlay = (requestedTrackIdx = 0) => {
+    if (!inspected) return;
+    if (inspected.source === "library") {
+      if (!inspectedAlbum) return;
+      setSourceHidden(false);
+      setInspected(null);
+      setInspectPhase("closed");
+      startAlbum(inspectedAlbum, requestedTrackIdx);
+      return;
+    }
+    const qIdx = queueRef.current.findIndex((x) => x.id === inspected.id);
+    if (qIdx < 0) {
+      setSourceHidden(false);
+      setInspected(null);
+      setInspectPhase("closed");
+      return;
+    }
+    const it = queueRef.current[qIdx];
+    const tIdx = Math.max(0, Math.min(it.tracks.length - 1, requestedTrackIdx));
+    setSourceHidden(false);
+    setInspected(null);
+    setInspectPhase("closed");
+
+    if (qIdx === idx && tIdx === safeTrackIdx) {
+      play();
+      if (view === "library") setView("listen");
+    } else if (qIdx === idx) {
+      jump(qIdx, tIdx);
+      if (view === "library") setView("listen");
+    } else if (view === "listen" && tray && !prefersReducedMotion()) {
+      handleExtractStart(qIdx, tIdx);
+      setExtractReq({ id: it.id, seq: ++extractSeqRef.current });
+    } else {
+      jump(qIdx, tIdx);
+      if (view === "library") setView("listen");
+    }
+  };
+
+  const handleInspectQueueAction = (mode: "next" | "end") => {
+    if (!inspectedAlbum) return;
+    const ids = mode === "next" ? playAlbumNext(inspectedAlbum) : addAlbum(inspectedAlbum);
+    setSourceHidden(false);
+    setInspected(null);
+    setInspectPhase("closed");
+    if (ids.length && view === "library") {
+      setQueueLaunch({ seq: ++queueLaunchSeqRef.current, albumName: inspectedAlbum.name, ids });
+    }
+  };
+
+  const handleInspectTrackQueue = (tr: InspectTrack, mode: "next" | "end") => {
+    const artKey = inspected?.source === "library"
+      ? inspectedAlbum?.tracks[0]?.key ?? tr.key
+      : inspectedQueueItem?.artKey ?? tr.key;
+    queueSingle(tr, artKey, mode);
+  };
+
+  const handleInspectRemove = () => {
+    if (inspectedQueueIdx < 0 || inspectedQueueIdx === idx) return;
+    removeAt(inspectedQueueIdx);
+    setSourceHidden(false);
+    setInspected(null);
+    setInspectPhase("closed");
+  };
+
   keys.current = (e) => {
     if ((e.target as HTMLElement).tagName === "INPUT") return;
     if (e.code === "Space") { e.preventDefault(); toggle(); }
     else if (e.code === "ArrowRight") e.shiftKey ? next() : (audio.currentTime += 5);
     else if (e.code === "ArrowLeft") e.shiftKey ? prev() : (audio.currentTime -= 5);
-    else if (e.key === "q") setTray((t) => !t);
-    else if (e.key === "l") setView((v) => (v === "listen" ? "library" : "listen"));
+    else if (!inspectedRef.current && e.key === "q") setTray((t) => !t);
+    else if (!inspectedRef.current && e.key === "l") setView((v) => (v === "listen" ? "library" : "listen"));
   };
   useEffect(() => {
     const f = (e: KeyboardEvent) => keys.current(e);
@@ -1246,7 +1433,7 @@ export default function App() {
 
       <div className={"pane listen" + (view === "library" ? " away" : "") + (tray ? " tray-open" : "")}>
         <Scene
-          active={view === "listen"}
+          active={view === "listen" && !bgPaused}
           spin={spin}
           playing={playing}
           trackKey={sceneTrackKey}
@@ -1317,7 +1504,7 @@ export default function App() {
           onPointerUp={recUp}
         />
         {!cur && <button className="btn go load" onClick={loadFolder}>Load folder</button>}
-        {note && <div className="note">{note}</div>}
+        {note && <div className="note" style={{ zIndex: 50 }}>{note}</div>}
 
         <div className="transport">
           <button className="btn" onClick={prev}>Prev</button>
@@ -1327,6 +1514,7 @@ export default function App() {
 
         <QueueBin
           open={tray}
+          paused={bgPaused}
           items={queueSleeves}
           idx={idx}
           arts={arts}
@@ -1334,7 +1522,13 @@ export default function App() {
           liveFrac={liveFrac}
           activeOnPlatterId={!sceneHoldNull && curItem ? curItem.id : null}
           flyingId={transfer?.itemId ?? null}
+          inspectedId={inspected?.source === "queue" && view === "listen" ? inspected.id : null}
+          hideInspected={sourceHidden}
+          quietHideId={inspected?.source === "library" && sourceHidden ? inspectedReleaseId : null}
+          originGetterRef={trayOriginGetterRef}
+          extractReq={extractReq}
           fmt={fmt}
+          onInspect={openInspectQueue}
           onJump={jump}
           onQueueSingle={queueSingle}
           onExtractStart={handleExtractStart}
@@ -1359,6 +1553,7 @@ export default function App() {
 
       <Library
         active={view === "library"}
+        paused={bgPaused}
         libCount={lib.length}
         albums={albums}
         queueItems={queueSleeves}
@@ -1369,13 +1564,19 @@ export default function App() {
         arts={arts}
         query={q}
         activeAlbumName={curItem?.name ?? null}
+        inspectedAlbumName={inspected?.source === "library" ? inspected.albumName : null}
+        inspectedQueueId={inspected?.source === "queue" && view === "library" ? inspected.id : null}
+        hideInspected={sourceHidden}
+        quietHideQueueId={inspected?.source === "library" ? inspectedReleaseId : null}
+        albumOriginGetterRef={albumOriginGetterRef}
+        queueOriginGetterRef={railOriginGetterRef}
+        queueLaunch={queueLaunch}
         fmt={fmt}
         onQueryChange={setQ}
         onBack={() => setView("listen")}
         onLoadFolder={loadFolder}
-        onStartAlbum={startAlbum}
-        onPlayAlbumNext={playAlbumNext}
-        onAddAlbum={addAlbum}
+        onInspectAlbum={openInspectAlbum}
+        onInspectQueue={openInspectQueue}
         onQueueSingle={queueSingle}
         onJump={jump}
         onRemove={removeAt}
@@ -1383,6 +1584,22 @@ export default function App() {
         onShuffle={shuffleUpcoming}
         onCycleRepeat={cycleRepeat}
         onClear={clearUpcoming}
+      />
+
+      <Inspect
+        item={inspectItem}
+        origin={inspected?.origin ?? null}
+        getOrigin={getInspectOrigin}
+        onPhaseChange={handleInspectPhaseChange}
+        onSourceHidden={handleInspectSourceHidden}
+        fmt={fmt}
+        onClose={handleInspectClose}
+        onPlay={handleInspectPlay}
+        onPlayNext={inspected?.source === "library" ? () => handleInspectQueueAction("next") : undefined}
+        onAddQueue={inspected?.source === "library" ? () => handleInspectQueueAction("end") : undefined}
+        onPlayTrackNext={(tr) => handleInspectTrackQueue(tr, "next")}
+        onAddTrackQueue={(tr) => handleInspectTrackQueue(tr, "end")}
+        onRemove={inspected?.source === "queue" ? handleInspectRemove : undefined}
       />
     </div>
   );
