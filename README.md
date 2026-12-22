@@ -1,6 +1,6 @@
 # Vivarium
 
-![Homescreen of Vivarium](media\image.png)
+![Homescreen of Vivarium](https://github.com/justinnova0915/vivarium/blob/master/media/image.png)
 
 A desktop music player for local files built around a record and vinyl-like experience instead of a traditional UI.
 
