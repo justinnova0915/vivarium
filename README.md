@@ -50,3 +50,11 @@ There is a basic browser file picker fallback if the native loader isn't availab
 > This is still a personal work in progress. Expect lots of issues with lighting, edge cases in embedded tags, responsiveness, and just bug in general.
 
 Most of the recent work has gone into getting the 3D sleeve transitions, depth clipping, and shadows to line up between the crate, library, and inspect views.
+
+## Whats next
+Upcoming feature and rough roadmap:
+* Library Overhaul + Search / Filter / Sort
+* Local Playback Stats & Listening History
+* Link-Based yt-dlp Downloader
+* Synced Lyrics (.lrc / Embedded)
+* EQ / Audio DSP

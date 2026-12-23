@@ -11,6 +11,7 @@ import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./I
 import { Flap, FLAP_MAX } from "./Flap";
 import { FlyingDisc } from "./FlyingDisc";
 import type { Transfer } from "./FlyingDisc";
+import Button from "./Button";
 import { fmt, Instruments } from "./Instruments";
 import type { AudioGraph } from "./Instruments";
 import { prefersReducedMotion } from "./media";
@@ -966,9 +967,9 @@ export default function App() {
         </div>
 
         <nav className="nav">
-          <button className="btn" onClick={loadFolder}>Load folder</button>
-          <button className={"btn" + (tray ? " active-dot" : "")} onClick={() => setTray((t) => !t)}>Queue</button>
-          <button className="btn" onClick={() => setView("library")}>Library</button>
+          <Button onClick={loadFolder}>Load folder</Button>
+          <Button activeDot={tray} onClick={() => setTray((t) => !t)}>Queue</Button>
+          <Button onClick={() => setView("library")}>Library</Button>
         </nav>
 
         <Instruments
@@ -993,9 +994,9 @@ export default function App() {
         {note && <div className="note" style={{ zIndex: 50 }}>{note}</div>}
 
         <div className="transport">
-          <button className="btn" onClick={prev}>Prev</button>
-          <button className="btn go" onClick={toggle}>{playing ? "Pause" : "Play"}</button>
-          <button className="btn" onClick={next}>Next</button>
+          <Button onClick={prev}>Prev</Button>
+          <Button variant="go" onClick={toggle}>{playing ? "Pause" : "Play"}</Button>
+          <Button onClick={next}>Next</Button>
         </div>
 
         <QueueBin
