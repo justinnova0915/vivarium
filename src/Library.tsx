@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import QueueBin from "./queue";
 import type { DropTarget, OriginGetter, PendingDrop, QueueSleeve, QueueTrack } from "./queue";
-import { registerImage } from "./Inspect";
 import type { InspectOrigin, InspectPhase } from "./Inspect";
+import { easeInOutCubic, easeOutCubic, prefersReducedMotion, registerImage } from "./media";
 import "./Library.css";
 
 export type LibraryTrack = {
@@ -47,9 +47,6 @@ type LaunchOrigin = {
   ids: string[];
 };
 
-type CoverRefMap = Map<string, HTMLButtonElement>;
-type LaunchOriginMap = Map<number, LaunchOrigin>;
-
 type Props = {
   active: boolean;
   libCount: number;
@@ -66,7 +63,6 @@ type Props = {
   inspectedQueueId?: string | null;
   inspectPhase?: InspectPhase;
   hideInspected?: boolean;
-  quietHideQueueId?: string | null;
   paused?: boolean;
   albumOriginGetterRef?: React.MutableRefObject<OriginGetter | null>;
   queueOriginGetterRef?: React.MutableRefObject<OriginGetter | null>;
@@ -77,9 +73,6 @@ type Props = {
   onLoadFolder: () => void;
   onInspectAlbum?: (a: AlbumGroup, origin?: InspectOrigin) => void;
   onInspectQueue?: (i: number, origin?: InspectOrigin) => void;
-  onStartAlbum?: (a: AlbumGroup) => void;
-  onPlayAlbumNext?: (a: AlbumGroup) => string[];
-  onAddAlbum?: (a: AlbumGroup) => string[];
   onQueueSingle?: (track: QueueTrack, artKey: string) => void;
   onJump?: (i: number, trackIdx?: number) => void;
   onRemove?: (i: number) => void;
@@ -91,14 +84,6 @@ type Props = {
 
 const LIFT_MS = 110;
 const ARC_MS = 430;
-
-const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
-const easeInOutCubic = (t: number) =>
-  t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-
-const prefersReducedMotion = () =>
-  typeof window !== "undefined" &&
-  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function FlySleeve({
   card,
@@ -237,8 +222,8 @@ export default function Library(p: Props) {
   const rackRef = useRef<HTMLDivElement>(null);
   const rulerRef = useRef<HTMLDivElement>(null);
   const rackThumbRef = useRef<HTMLDivElement>(null);
-  const coverRefs = useRef<CoverRefMap>(new Map());
-  const originsRef = useRef<LaunchOriginMap>(new Map());
+  const coverRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const originsRef = useRef<Map<number, LaunchOrigin>>(new Map());
   const handledQueueSeqRef = useRef(0);
   const flySeqRef = useRef(0);
 
@@ -261,7 +246,6 @@ export default function Library(p: Props) {
     thumb.style.transform = `translate3d(${ratio * (rulerW - thumbW)}px, 0, 0)`;
   };
 
-  // Live rack cover coordinates so Inspect's return flight lands cleanly back in the slot
   useEffect(() => {
     if (!albumOriginGetterRef) return;
     albumOriginGetterRef.current = (albumName: string) => {
@@ -270,12 +254,7 @@ export default function Library(p: Props) {
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return null;
       if (r.right < -20 || r.left > window.innerWidth + 20) return null;
-      return {
-        x: r.left + r.width / 2,
-        y: r.top + r.height / 2,
-        size: r.width,
-        rotX: 0,
-      };
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, size: r.width, rotX: 0 };
     };
     return () => {
       albumOriginGetterRef.current = null;
@@ -340,7 +319,6 @@ export default function Library(p: Props) {
     setFlyCards((prev) => [...prev, ...newCards]);
   }, []);
 
-  // Launch the flying sleeve card when an album is queued from inside Inspect
   useEffect(() => {
     if (!active || !queueLaunch || !queueLaunch.ids.length) return;
     if (handledQueueSeqRef.current === queueLaunch.seq) return;
@@ -417,14 +395,8 @@ export default function Library(p: Props) {
                 key={a.name}
                 style={{ ["--i" as string]: Math.min(i, 8) }}
               >
-                <div
-                  className="sleeve-body"
-                  style={isInspectedAlbum ? { pointerEvents: "none" } : undefined}
-                >
-                  <div
-                    className="sleeve-media"
-                    style={isInspectedAlbum && hideInspected ? { visibility: "hidden" } : undefined}
-                  >
+                <div className="sleeve-body" style={isInspectedAlbum ? { pointerEvents: "none" } : undefined}>
+                  <div className="sleeve-media" style={isInspectedAlbum && hideInspected ? { visibility: "hidden" } : undefined}>
                     <div className="sleeve-vinyl" aria-hidden="true">
                       <i className="vinyl-label" />
                     </div>
@@ -438,14 +410,7 @@ export default function Library(p: Props) {
                         if (img) registerImage(img, e.currentTarget.querySelector("img"));
                         const r = e.currentTarget.getBoundingClientRect();
                         const origin: InspectOrigin | undefined =
-                          r.width > 0
-                            ? {
-                                x: r.left + r.width / 2,
-                                y: r.top + r.height / 2,
-                                size: r.width,
-                                rotX: 0,
-                              }
-                            : undefined;
+                          r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2, size: r.width, rotX: 0 } : undefined;
                         p.onInspectAlbum?.(a, origin);
                       }}
                       title={`Inspect ${a.name}`}

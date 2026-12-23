@@ -2,8 +2,9 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import type { ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import { registerImage } from "./Inspect";
-import type { InspectOrigin, InspectPhase } from "./Inspect";
+import type { InspectOrigin, InspectPhase, OccluderBox } from "./Inspect";
+import { drawCroppedArt, easeInOutCubic, easeOutQuart, prefersReducedMotion, registerImage, trimText } from "./media";
+import { BoxMaterials, CrateSleeveMesh, NO_RAYCAST } from "./jacket3d";
 import "./queue.css";
 
 export type QueueTrack = {
@@ -30,60 +31,19 @@ export type DiscLaunch = {
   x: number;
   y: number;
   size: number;
-  slotTopY: number;
   slotRightX?: number;
 };
 
-export type DropTarget = {
-  trackId: string;
-  x: number;
-  y: number;
-  size: number;
-};
-
-export type PendingDrop = {
-  seq: number;
-  ids: string[];
-};
-
-export type ExtractRequest = {
-  id: string;
-  seq: number;
-};
-
+export type DropTarget = { trackId: string; x: number; y: number; size: number };
+export type PendingDrop = { seq: number; ids: string[] };
+export type ExtractRequest = { id: string; seq: number };
 export type OriginGetter = (id: string) => InspectOrigin | null;
 
 type RepeatMode = "off" | "all" | "one";
 type Orientation = "vertical" | "horizontal";
-
-type SleeveAnim = {
-  pos: number;
-  rotX: number;
-  tz: number;
-  discPeek: number;
-};
-
-type ProxyFlight = {
-  mode: "enter" | "exit";
-  id: string;
-  startMs: number;
-  durationMs: number;
-  startRotX: number;
-};
-
-type OccluderBox = {
-  x: number;
-  y: number;
-  z: number;
-  w: number;
-  h: number;
-  d: number;
-  rotX: number;
-};
-
-type SleeveAnimMap = Map<string, SleeveAnim>;
+type SleeveAnim = { pos: number; rotX: number; tz: number; discPeek: number };
+type ProxyFlight = { mode: "enter" | "exit"; id: string; startMs: number; durationMs: number; startRotX: number };
 type ExtractState = { id: string; elapsed: number; fired: boolean };
-type IdSet = Set<string>;
 
 type Props = {
   open: boolean;
@@ -101,7 +61,6 @@ type Props = {
   inspectedId?: string | null;
   inspectPhase?: InspectPhase;
   hideInspected?: boolean;
-  quietHideId?: string | null;
   paused?: boolean;
   originGetterRef?: React.MutableRefObject<OriginGetter | null>;
   hiddenSleeveIds?: string[];
@@ -125,18 +84,16 @@ const W = 256;
 const H = 256;
 const HIT_CROSS_PAD = 24;
 
-// Hollow two-card jacket dimensions (open right +X in both vertical crate and horizontal rail)
 const CARD_T = 1.0;
 const CAVITY = 2.0;
 const WALL_W = 2.0;
-const THICK_V = CARD_T * 2 + CAVITY; // 4
-const THICK_H = CARD_T * 2 + CAVITY; // 4
+const THICK = CARD_T * 2 + CAVITY;
 const DISC_THICK = 1.2;
 const DISC_R = W * 0.45;
 const DISC_BASE_X = -2;
 
 const DEG = Math.PI / 180;
-const REST_RX = 70 * DEG; // leaning back 20° from upright so the front cover tips toward the viewer
+const REST_RX = 70 * DEG;
 const STEP_V = 24;
 const GAP_H = 20;
 const STEP_H_FLAT = W + GAP_H;
@@ -149,30 +106,26 @@ const H_MAX_HALF_ANGLE = 8 * DEG;
 const WHEEL_STEP = 45;
 const MAX_FLY_FRAME = 4;
 
-// Synced with Inspect.tsx flight durations so the shadow proxy follows the flying jacket
 const INSPECT_ENTER_MS = 380;
 const INSPECT_EXIT_MS = 320;
 
-// Vertical leaning crate dimensions (floor meets the bottom edge of a 70° sleeve)
 const BACK_CLEAR = 18;
 const RAIL_H = 3;
-const FLOOR_Z_V = Math.ceil(H * Math.sin(REST_RX) + (THICK_V / 2) * Math.cos(REST_RX)) + RAIL_H;
+const FLOOR_Z_V = Math.ceil(H * Math.sin(REST_RX) + (THICK / 2) * Math.cos(REST_RX)) + RAIL_H;
 const RAIL_OFFSET = 74;
 const BOOKEND_THICK = 14;
 const BOOKEND_GAP = 4;
 const BOOKEND_H_V = FLOOR_Z_V - RAIL_H - 14;
-const REST_DEPTH_Y = H * Math.cos(REST_RX) + (THICK_V / 2) * Math.sin(REST_RX);
+const REST_DEPTH_Y = H * Math.cos(REST_RX) + (THICK / 2) * Math.sin(REST_RX);
 
-// Horizontal shallow face-up display tray dimensions (disc peeks out right +X above neighbors)
 const FLAT_BIN_DEPTH = 32;
-const FLAT_REST_Z = -FLAT_BIN_DEPTH + RAIL_H + THICK_H / 2;
+const FLAT_REST_Z = -FLAT_BIN_DEPTH + RAIL_H + THICK / 2;
 const FLAT_HOVER_Z = -10;
 const FLAT_BOOKEND_H = 26;
 const FLAT_DISC_PEEK = 46;
 
 const Z_PLANE = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 const TMP_PT = new THREE.Vector3();
-const TMP_SLOT = new THREE.Vector3();
 const TMP_SLOT_R = new THREE.Vector3();
 const TMP_DISC = new THREE.Vector3();
 const TMP_EDGE = new THREE.Vector3();
@@ -181,13 +134,9 @@ const TMP_ORIGIN_E = new THREE.Vector3();
 const TMP_UNPROJ = new THREE.Vector3();
 const TMP_DIR = new THREE.Vector3();
 const TMP_NDC = new THREE.Vector2();
-const NO_RAYCAST = () => null;
-
-const easeOutQuart = (t: number) => 1 - Math.pow(1 - t, 4);
-const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
 const minSepV = (prevRot: number, currRot: number) => {
-  const halfT = THICK_V / 2;
+  const halfT = THICK / 2;
   let req = STEP_V;
 
   if (prevRot > 0.005 && currRot > 0.005) {
@@ -223,32 +172,17 @@ const minSepV = (prevRot: number, currRot: number) => {
 };
 
 const horizontalDist = (worldW: number, worldH: number) =>
-  Math.max(
-    worldH / 2 / Math.tan((FOV * DEG) / 2),
-    worldW / 2 / Math.tan(H_MAX_HALF_ANGLE)
-  );
+  Math.max(worldH / 2 / Math.tan((FOV * DEG) / 2), worldW / 2 / Math.tan(H_MAX_HALF_ANGLE));
 
 const horizontalContentSpan = (count: number) =>
-  LEFT_PAD_H +
-  Math.max(0, count - 1) * STEP_H_FLAT +
-  W +
-  Math.max(BOOKEND_GAP, FLAT_DISC_PEEK + 6) +
-  BOOKEND_THICK +
-  28;
-
-const prefersReducedMotion = () =>
-  typeof window !== "undefined" &&
-  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  LEFT_PAD_H + Math.max(0, count - 1) * STEP_H_FLAT + W + Math.max(BOOKEND_GAP, FLAT_DISC_PEEK + 6) + BOOKEND_THICK + 28;
 
 function isOverInspectChrome(x: number, y: number) {
-  const selectors = [".insp-close", ".insp-bar"];
-  for (const sel of selectors) {
+  for (const sel of [".insp-close", ".insp-bar"]) {
     const el = document.querySelector(sel);
     if (!el) continue;
     const r = el.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
-      return true;
-    }
+    if (r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
   }
   return false;
 }
@@ -277,102 +211,40 @@ function makeGrooveTex() {
   return t;
 }
 
-function makeFloorTex(isH: boolean) {
+function makeCrateTex(isH: boolean, isWall: boolean) {
   const c = document.createElement("canvas");
+  c.width = isH ? (isWall ? 256 : 512) : (isWall ? 128 : 256);
+  c.height = isH ? (isWall ? 96 : 256) : STEP_V * 2;
+  const g = c.getContext("2d")!;
+  g.fillStyle = isWall ? "#bfbeb8" : "#b4b3ad";
+  g.fillRect(0, 0, c.width, c.height);
   if (isH) {
-    c.width = 512;
-    c.height = 256;
-    const g = c.getContext("2d")!;
-    g.fillStyle = "#b4b3ad";
-    g.fillRect(0, 0, c.width, c.height);
-    g.fillStyle = "rgba(23,23,22,0.18)";
+    g.fillStyle = isWall ? "rgba(23,23,22,0.2)" : "rgba(23,23,22,0.18)";
     g.fillRect(0, 0, 2, c.height);
     g.fillStyle = "rgba(255,255,255,0.22)";
     g.fillRect(2, 0, 1.5, c.height);
-    g.fillStyle = "rgba(23,23,22,0.36)";
-    g.fillRect(0, 0, 3, 12);
-    g.fillRect(0, c.height - 12, 3, 12);
-  } else {
-    c.width = 256;
-    c.height = STEP_V * 2;
-    const g = c.getContext("2d")!;
-    g.fillStyle = "#b4b3ad";
-    g.fillRect(0, 0, c.width, c.height);
-    g.fillStyle = "rgba(23,23,22,0.14)";
-    g.fillRect(0, 0, c.width, 1.5);
-    g.fillStyle = "rgba(255,255,255,0.2)";
-    g.fillRect(0, 1.5, c.width, 1);
-    g.fillStyle = "rgba(23,23,22,0.34)";
-    g.fillRect(0, 0, 10, 2);
-    g.fillRect(c.width - 10, 0, 10, 2);
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.wrapS = isH ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
-  t.wrapT = isH ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
-  t.anisotropy = 4;
-  return t;
-}
-
-function makeWallSlotTex(isH: boolean) {
-  const c = document.createElement("canvas");
-  if (isH) {
-    c.width = 256;
-    c.height = 96;
-    const g = c.getContext("2d")!;
-    g.fillStyle = "#bfbeb8";
-    g.fillRect(0, 0, c.width, c.height);
-    g.fillStyle = "rgba(23,23,22,0.2)";
-    g.fillRect(0, 0, 2, c.height);
-    g.fillStyle = "rgba(255,255,255,0.22)";
-    g.fillRect(2, 0, 1.5, c.height);
-  } else {
-    c.width = 128;
-    c.height = STEP_V * 2;
-    const g = c.getContext("2d")!;
-    g.fillStyle = "#bfbeb8";
-    g.fillRect(0, 0, c.width, c.height);
-    g.fillStyle = "rgba(23,23,22,0.18)";
-    g.fillRect(0, 0, c.width, 1.5);
-    g.fillStyle = "rgba(255,255,255,0.22)";
-    g.fillRect(0, 1.5, c.width, 1);
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.wrapS = isH ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
-  t.wrapT = isH ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
-  t.anisotropy = 4;
-  return t;
-}
-
-function trimText(g: CanvasRenderingContext2D, text: string, maxW: number) {
-  if (g.measureText(text).width <= maxW) return text;
-  let s = text;
-  while (s.length > 1 && g.measureText(s + "…").width > maxW) s = s.slice(0, -1);
-  return s + "…";
-}
-
-function drawCroppedArt(g: CanvasRenderingContext2D, img: HTMLImageElement | null, fallbackTitle: string) {
-  g.fillStyle = "#d6d5d0";
-  g.fillRect(0, 0, W, H);
-  if (img && img.naturalWidth > 0) {
-    const ir = img.naturalWidth / img.naturalHeight;
-    let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight;
-    if (ir > 1) {
-      sw = img.naturalHeight;
-      sx = (img.naturalWidth - sw) / 2;
-    } else {
-      sh = img.naturalWidth;
-      sy = (img.naturalHeight - sh) / 2;
+    if (!isWall) {
+      g.fillStyle = "rgba(23,23,22,0.36)";
+      g.fillRect(0, 0, 3, 12);
+      g.fillRect(0, c.height - 12, 3, 12);
     }
-    g.drawImage(img, sx, sy, sw, sh, 0, 0, W, H);
   } else {
-    g.fillStyle = "rgba(23,23,22,0.16)";
-    g.font = "700 58px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    g.fillText(fallbackTitle.slice(0, 2).toUpperCase(), W / 2, H / 2 - 12);
+    g.fillStyle = isWall ? "rgba(23,23,22,0.18)" : "rgba(23,23,22,0.14)";
+    g.fillRect(0, 0, c.width, 1.5);
+    g.fillStyle = isWall ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.2)";
+    g.fillRect(0, 1.5, c.width, isWall ? 1.5 : 1);
+    if (!isWall) {
+      g.fillStyle = "rgba(23,23,22,0.34)";
+      g.fillRect(0, 0, 10, 2);
+      g.fillRect(c.width - 10, 0, 10, 2);
+    }
   }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = isH ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  t.wrapT = isH ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  return t;
 }
 
 function drawCoverFace(
@@ -395,9 +267,12 @@ function drawCoverFace(
   const g = c.getContext("2d")!;
   g.setTransform(S, 0, 0, S, 0, 0);
 
-  drawCroppedArt(g, p.img, p.item.title);
+  drawCroppedArt(g, p.img, p.item.title, W, {
+    font: "'Helvetica Neue', Helvetica, Arial, sans-serif",
+    yOffset: -12,
+    alpha: 0.16,
+  });
 
-  // Vertical leaning crate: pure unobstructed cover art with no overlay text, header strip, or cards.
   if (!p.flatMode) {
     g.strokeStyle = p.isNow ? "#ff4f1f" : p.isHovered ? "#171716" : "rgba(23,23,22,0.28)";
     g.lineWidth = p.isNow ? 4 : p.isHovered ? 2.5 : 1.5;
@@ -406,7 +281,6 @@ function drawCoverFace(
     return;
   }
 
-  // Horizontal rail: stays face-up with title on cover.
   const grad = g.createLinearGradient(0, H - 84, 0, H);
   grad.addColorStop(0, "rgba(23,23,22,0)");
   grad.addColorStop(0.5, "rgba(23,23,22,0.62)");
@@ -427,8 +301,6 @@ function drawCoverFace(
     g.fillRect(42, 8, 36, 22);
     g.fillStyle = "#171716";
     g.font = "700 10px 'Helvetica Neue', Helvetica, Arial, sans-serif";
-    g.textAlign = "center";
-    g.textBaseline = "middle";
     g.fillText("CUT", 60, 19.5);
   }
 
@@ -463,9 +335,7 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
     const light = lightRef.current;
     if (!light) return;
     scene.add(light.target);
-    return () => {
-      scene.remove(light.target);
-    };
+    return () => { scene.remove(light.target); };
   }, [scene]);
 
   useFrame(() => {
@@ -474,10 +344,7 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
     const unitPx = isH ? size.height / H_WORLD_H : 1;
     const worldW = isH ? size.width / unitPx : size.width;
 
-    const dist = isH
-      ? horizontalDist(worldW, worldH)
-      : worldH / 2 / Math.tan((FOV * DEG) / 2);
-
+    const dist = isH ? horizontalDist(worldW, worldH) : worldH / 2 / Math.tan((FOV * DEG) / 2);
     const targetFov = isH ? (2 * Math.atan(worldH / 2 / dist)) / DEG : FOV;
     const targetNear = isH ? Math.max(10, dist - 600) : 10;
     const targetFar = isH ? dist + 1000 : 4000;
@@ -539,7 +406,7 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
   return (
     <directionalLight
       ref={lightRef}
-      position={isH ? [-160, 220, 560] : [-260, 100, 680]}
+      position={[-300, 400, 300]}
       intensity={2.05}
       castShadow
       shadow-mapSize={[1024, 1024]}
@@ -558,8 +425,8 @@ function CameraRig({ scrollRef, isH }: { scrollRef: React.MutableRefObject<numbe
 
 function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; bookendRef: React.MutableRefObject<THREE.Group | null> }) {
   const { size } = useThree();
-  const baseFloorTex = useMemo(() => makeFloorTex(isH), [isH]);
-  const baseWallTex = useMemo(() => makeWallSlotTex(isH), [isH]);
+  const baseFloorTex = useMemo(() => makeCrateTex(isH, false), [isH]);
+  const baseWallTex = useMemo(() => makeCrateTex(isH, true), [isH]);
 
   useEffect(() => () => {
     baseFloorTex.dispose();
@@ -592,6 +459,11 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
   const innerColor = "#c2c1bb";
   const railColor = "#9e9d97";
   const channelColor = "#5c5b56";
+  const wallFaces: [string, string, string, string, { color: string; roughness: number }, { color: string; roughness: number }] = [
+    innerColor, innerColor, innerColor, innerColor,
+    { color: rimColor, roughness: 0.8 },
+    { color: innerColor, roughness: 0.9 },
+  ];
 
   if (isH) {
     const leftOriginX = -worldW / 2 + LEFT_PAD_H;
@@ -629,24 +501,12 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
             </mesh>
           </group>
         ))}
-        <mesh position={[fullCenterX, innerHalfH + wallThick / 2, -FLAT_BIN_DEPTH / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
-          <boxGeometry args={[fullLen, wallThick, FLAT_BIN_DEPTH]} />
-          <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-          <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
-        </mesh>
-        <mesh position={[fullCenterX, -(innerHalfH + wallThick / 2), -FLAT_BIN_DEPTH / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
-          <boxGeometry args={[fullLen, wallThick, FLAT_BIN_DEPTH]} />
-          <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-          <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
-        </mesh>
+        {[1, -1].map((s) => (
+          <mesh key={s} position={[fullCenterX, s * (innerHalfH + wallThick / 2), -FLAT_BIN_DEPTH / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
+            <boxGeometry args={[fullLen, wallThick, FLAT_BIN_DEPTH]} />
+            <BoxMaterials faces={wallFaces} />
+          </mesh>
+        ))}
         <mesh position={[slotCenterX, innerHalfH - 0.15, -FLAT_BIN_DEPTH / 2]} rotation={[Math.PI / 2, 0, 0]} receiveShadow raycast={NO_RAYCAST}>
           <planeGeometry args={[slotLen, FLAT_BIN_DEPTH]} />
           <meshStandardMaterial map={baseWallTex} roughness={0.9} />
@@ -657,44 +517,36 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
         </mesh>
         <mesh position={[backInnerX - backThick / 2, 0, -FLAT_BIN_DEPTH / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
           <boxGeometry args={[backThick, innerH + wallThick * 2, FLAT_BIN_DEPTH]} />
-          <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-          <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
+          <BoxMaterials faces={wallFaces} />
         </mesh>
         <mesh position={[backInnerX, 0, 0.25]} raycast={NO_RAYCAST}>
           <planeGeometry args={[1, innerH + 2]} />
           <meshBasicMaterial color="#171716" transparent opacity={0.28} />
         </mesh>
-        <mesh position={[fullCenterX, innerHalfH, 0.25]} raycast={NO_RAYCAST}>
-          <planeGeometry args={[fullLen, 1]} />
-          <meshBasicMaterial color="#171716" transparent opacity={0.28} />
-        </mesh>
-        <mesh position={[fullCenterX, -innerHalfH, 0.25]} raycast={NO_RAYCAST}>
-          <planeGeometry args={[fullLen, 1]} />
-          <meshBasicMaterial color="#171716" transparent opacity={0.28} />
-        </mesh>
+        {[innerHalfH, -innerHalfH].map((y) => (
+          <mesh key={y} position={[fullCenterX, y, 0.25]} raycast={NO_RAYCAST}>
+            <planeGeometry args={[fullLen, 1]} />
+            <meshBasicMaterial color="#171716" transparent opacity={0.28} />
+          </mesh>
+        ))}
         <mesh position={[binEndX + wallThick / 2, 0, -FLAT_BIN_DEPTH / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
           <boxGeometry args={[wallThick, innerH + wallThick * 2, FLAT_BIN_DEPTH]} />
-          <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-          <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-          <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
+          <BoxMaterials faces={wallFaces} />
         </mesh>
         {count > 0 && (
           <group ref={(el) => { bookendRef.current = el; }} position={[restRearX + BOOKEND_THICK / 2, 0, -FLAT_BIN_DEPTH + RAIL_H + FLAT_BOOKEND_H / 2]}>
             <mesh castShadow receiveShadow raycast={NO_RAYCAST}>
               <boxGeometry args={[BOOKEND_THICK, innerH - 4, FLAT_BOOKEND_H]} />
-              <meshStandardMaterial attach="material-0" color="#3d3d3a" roughness={0.76} />
-              <meshStandardMaterial attach="material-1" color="#2e2e2b" roughness={0.9} />
-              <meshStandardMaterial attach="material-2" color="#363633" roughness={0.8} />
-              <meshStandardMaterial attach="material-3" color="#363633" roughness={0.8} />
-              <meshStandardMaterial attach="material-4" color="#454541" roughness={0.72} />
-              <meshStandardMaterial attach="material-5" color="#2c2c29" roughness={0.88} />
+              <BoxMaterials
+                faces={[
+                  { color: "#3d3d3a", roughness: 0.76 },
+                  { color: "#2e2e2b", roughness: 0.9 },
+                  { color: "#363633", roughness: 0.8 },
+                  { color: "#363633", roughness: 0.8 },
+                  { color: "#454541", roughness: 0.72 },
+                  { color: "#2c2c29", roughness: 0.88 },
+                ]}
+              />
             </mesh>
             <mesh position={[0, 0, FLAT_BOOKEND_H / 2 + 0.12]} raycast={NO_RAYCAST}>
               <planeGeometry args={[1, innerH - 6]} />
@@ -710,7 +562,6 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
     );
   }
 
-  // Vertical crate mode
   const topOriginY = size.height / 2 - TOP_PAD;
   const backInnerY = topOriginY + BACK_CLEAR;
   const backTopY = size.height / 2;
@@ -747,24 +598,12 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
           </mesh>
         </group>
       ))}
-      <mesh position={[-(innerHalfW + wallThick / 2), fullCenterY, -FLOOR_Z_V / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
-        <boxGeometry args={[wallThick, fullLen, FLOOR_Z_V]} />
-        <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-        <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
-      </mesh>
-      <mesh position={[innerHalfW + wallThick / 2, fullCenterY, -FLOOR_Z_V / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
-        <boxGeometry args={[wallThick, fullLen, FLOOR_Z_V]} />
-        <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-        <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
-      </mesh>
+      {[-1, 1].map((s) => (
+        <mesh key={s} position={[s * (innerHalfW + wallThick / 2), fullCenterY, -FLOOR_Z_V / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
+          <boxGeometry args={[wallThick, fullLen, FLOOR_Z_V]} />
+          <BoxMaterials faces={wallFaces} />
+        </mesh>
+      ))}
       <mesh position={[-innerHalfW + 0.15, slotCenterY, -FLOOR_Z_V / 2]} rotation={[0, Math.PI / 2, 0]} receiveShadow raycast={NO_RAYCAST}>
         <planeGeometry args={[FLOOR_Z_V, slotLen]} />
         <meshStandardMaterial map={baseWallTex} roughness={0.9} />
@@ -775,44 +614,36 @@ function BinCrate({ count, isH, bookendRef }: { count: number; isH: boolean; boo
       </mesh>
       <mesh position={[0, backInnerY + backThick / 2, -FLOOR_Z_V / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
         <boxGeometry args={[innerW + wallThick * 2, backThick, FLOOR_Z_V]} />
-        <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-        <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
+        <BoxMaterials faces={wallFaces} />
       </mesh>
       <mesh position={[0, backInnerY, 0.25]} raycast={NO_RAYCAST}>
         <planeGeometry args={[innerW + 2, 1]} />
         <meshBasicMaterial color="#171716" transparent opacity={0.28} />
       </mesh>
-      <mesh position={[-innerHalfW, fullCenterY, 0.25]} raycast={NO_RAYCAST}>
-        <planeGeometry args={[1, fullLen]} />
-        <meshBasicMaterial color="#171716" transparent opacity={0.28} />
-      </mesh>
-      <mesh position={[innerHalfW, fullCenterY, 0.25]} raycast={NO_RAYCAST}>
-        <planeGeometry args={[1, fullLen]} />
-        <meshBasicMaterial color="#171716" transparent opacity={0.28} />
-      </mesh>
+      {[-innerHalfW, innerHalfW].map((x) => (
+        <mesh key={x} position={[x, fullCenterY, 0.25]} raycast={NO_RAYCAST}>
+          <planeGeometry args={[1, fullLen]} />
+          <meshBasicMaterial color="#171716" transparent opacity={0.28} />
+        </mesh>
+      ))}
       <mesh position={[0, binBottomY - wallThick / 2, -FLOOR_Z_V / 2]} castShadow receiveShadow raycast={NO_RAYCAST}>
         <boxGeometry args={[innerW + wallThick * 2, wallThick, FLOOR_Z_V]} />
-        <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-1" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.88} />
-        <meshStandardMaterial attach="material-4" color={rimColor} roughness={0.8} />
-        <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.9} />
+        <BoxMaterials faces={wallFaces} />
       </mesh>
       {count > 0 && (
         <group ref={(el) => { bookendRef.current = el; }} position={[0, restRearY - BOOKEND_THICK / 2, -FLOOR_Z_V + RAIL_H + BOOKEND_H_V / 2]}>
           <mesh castShadow receiveShadow raycast={NO_RAYCAST}>
             <boxGeometry args={[innerW - 4, BOOKEND_THICK, BOOKEND_H_V]} />
-            <meshStandardMaterial attach="material-0" color="#363633" roughness={0.8} />
-            <meshStandardMaterial attach="material-1" color="#363633" roughness={0.8} />
-            <meshStandardMaterial attach="material-2" color="#2e2e2b" roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color="#3d3d3a" roughness={0.76} />
-            <meshStandardMaterial attach="material-4" color="#454541" roughness={0.72} />
-            <meshStandardMaterial attach="material-5" color="#2c2c29" roughness={0.88} />
+            <BoxMaterials
+              faces={[
+                { color: "#363633", roughness: 0.8 },
+                { color: "#363633", roughness: 0.8 },
+                { color: "#2e2e2b", roughness: 0.9 },
+                { color: "#3d3d3a", roughness: 0.76 },
+                { color: "#454541", roughness: 0.72 },
+                { color: "#2c2c29", roughness: 0.88 },
+              ]}
+            />
           </mesh>
           <mesh position={[0, 0, BOOKEND_H_V / 2 + 0.12]} raycast={NO_RAYCAST}>
             <planeGeometry args={[innerW - 6, 1]} />
@@ -888,20 +719,8 @@ function Sleeve3D(p: {
   onClick: () => void;
 }) {
   const {
-    i,
-    item,
-    isH,
-    isNow,
-    isHovered,
-    isSleeveHidden,
-    isDiscHidden,
-    ignorePointer,
-    extractRef,
-    inspectedIdRef,
-    liveFrac,
-    durText,
-    art,
-    grooveTex,
+    i, item, isH, isNow, isHovered, isSleeveHidden, isDiscHidden,
+    ignorePointer, extractRef, inspectedIdRef, liveFrac, durText, art, grooveTex,
   } = p;
   const { size, invalidate } = useThree();
   const [img, setImg] = useState<HTMLImageElement | null>(null);
@@ -921,9 +740,7 @@ function Sleeve3D(p: {
       }
     };
     el.src = art;
-    return () => {
-      dead = true;
-    };
+    return () => { dead = true; };
   }, [art]);
 
   const coverCanvas = useMemo(() => document.createElement("canvas"), []);
@@ -937,18 +754,9 @@ function Sleeve3D(p: {
   useEffect(() => () => coverTex.dispose(), [coverTex]);
 
   useEffect(() => {
-    drawCoverFace(coverCanvas, {
-      i,
-      item,
-      durText,
-      isNow,
-      isHovered,
-      flatMode: isH,
-      img,
-    });
+    drawCoverFace(coverCanvas, { i, item, durText, isNow, isHovered, flatMode: isH, img });
     coverTex.needsUpdate = true;
     invalidate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coverCanvas, coverTex, i, item.title, item.artist, item.kind, item.tracks.length, durText, isNow, isHovered, isH, img, invalidate]);
 
   const unitPx = isH ? size.height / H_WORLD_H : 1;
@@ -966,13 +774,29 @@ function Sleeve3D(p: {
   };
 
   const edgeColor = isNow ? "#cf4018" : "#bdbcb6";
-  const backColor = "#ecebe6";
-  const innerColor = "#2f2f2c";
+  const jacket = (
+    <CrateSleeveMesh
+      w={W}
+      h={H}
+      cardT={CARD_T}
+      cavity={CAVITY}
+      wallW={WALL_W}
+      discR={DISC_R}
+      discT={DISC_THICK}
+      discBaseX={DISC_BASE_X}
+      edgeColor={edgeColor}
+      backColor="#ecebe6"
+      innerColor="#2f2f2c"
+      coverTex={coverTex}
+      grooveTex={grooveTex}
+      isDiscHidden={isDiscHidden}
+      onDiscRef={p.onDiscRef}
+    />
+  );
 
   if (isH) {
     const barMaxW = W - 4;
     const barW = Math.max(0.01, barMaxW * liveFrac);
-
     return (
       <group
         ref={p.onGroupRef}
@@ -982,57 +806,9 @@ function Sleeve3D(p: {
         onClick={handleClick}
       >
         <group position={[W / 2, 0, 0]}>
-          {/* Disc housed inside the hollow cavity, sliding out the open +X right edge */}
-          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[DISC_BASE_X, 0, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
-            <cylinderGeometry args={[DISC_R, DISC_R, DISC_THICK, 64]} />
-            <meshStandardMaterial map={grooveTex} roughness={0.45} />
-          </mesh>
-          {/* Front card */}
-          <mesh position={[0, 0, (CAVITY + CARD_T) / 2]} castShadow receiveShadow>
-            <boxGeometry args={[W, H, CARD_T]} />
-            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-4" map={coverTex} roughness={0.82} />
-            <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.95} />
-          </mesh>
-          {/* Back card */}
-          <mesh position={[0, 0, -(CAVITY + CARD_T) / 2]} castShadow receiveShadow>
-            <boxGeometry args={[W, H, CARD_T]} />
-            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-4" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-5" color={backColor} roughness={0.88} />
-          </mesh>
-          {/* Glued top, bottom, and left edges (+X stays open) */}
-          <mesh position={[0, H / 2 - WALL_W / 2, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[W, WALL_W, CAVITY]} />
-            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
-          </mesh>
-          <mesh position={[0, -H / 2 + WALL_W / 2, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[W, WALL_W, CAVITY]} />
-            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
-          </mesh>
-          <mesh position={[-W / 2 + WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[WALL_W, H - WALL_W * 2, CAVITY]} />
-            <meshStandardMaterial color={edgeColor} roughness={0.9} />
-          </mesh>
-
+          {jacket}
           {isNow && (
-            <group position={[0, -H / 2 + 2.5, THICK_H / 2 + 0.25]}>
+            <group position={[0, -H / 2 + 2.5, THICK / 2 + 0.25]}>
               <mesh raycast={NO_RAYCAST}>
                 <planeGeometry args={[barMaxW, 4]} />
                 <meshBasicMaterial color="#171716" transparent opacity={0.35} />
@@ -1048,7 +824,6 @@ function Sleeve3D(p: {
     );
   }
 
-  // Vertical leaning crate mode (two thin cards glued on top/bottom/left, open right +X)
   const hitTop = i === 0 ? 10 : 4;
   const hitBottom = 20;
   const hitH = hitTop + hitBottom;
@@ -1073,55 +848,9 @@ function Sleeve3D(p: {
         onClick={handleClick}
       >
         <group position={[0, -H / 2, 0]}>
-          {/* Disc housed inside the hollow cavity, sliding out the open +X right edge */}
-          <mesh ref={p.onDiscRef} visible={!isDiscHidden} position={[DISC_BASE_X, 0, 0]} rotation={[Math.PI / 2, 0, 0]} castShadow receiveShadow>
-            <cylinderGeometry args={[DISC_R, DISC_R, DISC_THICK, 64]} />
-            <meshStandardMaterial map={grooveTex} roughness={0.45} />
-          </mesh>
-          <mesh position={[0, 0, (CAVITY + CARD_T) / 2]} castShadow receiveShadow>
-            <boxGeometry args={[W, H, CARD_T]} />
-            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-4" map={coverTex} roughness={0.82} />
-            <meshStandardMaterial attach="material-5" color={innerColor} roughness={0.95} />
-          </mesh>
-          <mesh position={[0, 0, -(CAVITY + CARD_T) / 2]} castShadow receiveShadow>
-            <boxGeometry args={[W, H, CARD_T]} />
-            <meshStandardMaterial attach="material-0" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-4" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-5" color={backColor} roughness={0.88} />
-          </mesh>
-          {/* Glued top, bottom, and left edges (+X stays open) */}
-          <mesh position={[0, H / 2 - WALL_W / 2, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[W, WALL_W, CAVITY]} />
-            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-3" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
-          </mesh>
-          <mesh position={[0, -H / 2 + WALL_W / 2, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[W, WALL_W, CAVITY]} />
-            <meshStandardMaterial attach="material-0" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-1" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-2" color={innerColor} roughness={0.95} />
-            <meshStandardMaterial attach="material-3" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-4" color={edgeColor} roughness={0.9} />
-            <meshStandardMaterial attach="material-5" color={edgeColor} roughness={0.9} />
-          </mesh>
-          <mesh position={[-W / 2 + WALL_W / 2, 0, 0]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[WALL_W, H - WALL_W * 2, CAVITY]} />
-            <meshStandardMaterial color={edgeColor} roughness={0.9} />
-          </mesh>
-
+          {jacket}
           {isNow && (
-            <group position={[0, H / 2 - 1, THICK_V / 2 + 0.2]}>
+            <group position={[0, H / 2 - 1, THICK / 2 + 0.2]}>
               <mesh raycast={NO_RAYCAST}>
                 <planeGeometry args={[W, 2]} />
                 <meshBasicMaterial color="#171716" transparent opacity={0.28} />
@@ -1147,7 +876,6 @@ function CrateScene(p: {
   inspectedId: string | null;
   inspectPhase: InspectPhase;
   hideInspected: boolean;
-  quietHideId: string | null;
   paused: boolean;
   activeOnPlatterId: string | null;
   flyingId: string | null;
@@ -1170,25 +898,9 @@ function CrateScene(p: {
   onDropTargets?: (seq: number, targets: DropTarget[]) => void;
 }) {
   const {
-    items,
-    isH,
-    hoverIdx,
-    inspectedId,
-    inspectPhase,
-    hideInspected,
-    quietHideId,
-    paused,
-    activeOnPlatterId,
-    flyingId,
-    hiddenSleeveIds,
-    pendingDrop,
-    scrollRef,
-    wellRef,
-    lastPointerRef,
-    ignorePointer,
-    extractRef,
-    inspectedIdRef,
-    originGetterRef,
+    items, isH, hoverIdx, inspectedId, inspectPhase, hideInspected, paused,
+    activeOnPlatterId, flyingId, hiddenSleeveIds, pendingDrop, scrollRef, wellRef,
+    lastPointerRef, ignorePointer, extractRef, inspectedIdRef, originGetterRef,
   } = p;
   const { size, camera, gl, invalidate } = useThree();
   const groupRefs = useRef<(THREE.Group | null)[]>([]);
@@ -1196,8 +908,8 @@ function CrateScene(p: {
   const discRefs = useRef<(THREE.Mesh | null)[]>([]);
   const bookendRef = useRef<THREE.Group | null>(null);
   const shadowProxyRef = useRef<THREE.Mesh | null>(null);
-  const animMap = useRef<SleeveAnimMap>(new Map());
-  const prevHiddenRef = useRef<IdSet>(new Set());
+  const animMap = useRef<Map<string, SleeveAnim>>(new Map());
+  const prevHiddenRef = useRef<Set<string>>(new Set());
   const prevInspectedIdRef = useRef<string | null>(inspectedId);
   const prevPhaseRef = useRef<InspectPhase>(inspectPhase);
   const exitKeepOpenRef = useRef(false);
@@ -1226,11 +938,11 @@ function CrateScene(p: {
     camera.updateMatrixWorld();
 
     if (isH) {
-      TMP_ORIGIN_C.set(W / 2, 0, THICK_H / 2).applyMatrix4(grp.matrixWorld).project(camera);
-      TMP_ORIGIN_E.set(W, 0, THICK_H / 2).applyMatrix4(grp.matrixWorld).project(camera);
+      TMP_ORIGIN_C.set(W / 2, 0, THICK / 2).applyMatrix4(grp.matrixWorld).project(camera);
+      TMP_ORIGIN_E.set(W, 0, THICK / 2).applyMatrix4(grp.matrixWorld).project(camera);
     } else {
-      TMP_ORIGIN_C.set(0, -H / 2, THICK_V / 2).applyMatrix4(grp.matrixWorld).project(camera);
-      TMP_ORIGIN_E.set(W / 2, -H / 2, THICK_V / 2).applyMatrix4(grp.matrixWorld).project(camera);
+      TMP_ORIGIN_C.set(0, -H / 2, THICK / 2).applyMatrix4(grp.matrixWorld).project(camera);
+      TMP_ORIGIN_E.set(W / 2, -H / 2, THICK / 2).applyMatrix4(grp.matrixWorld).project(camera);
     }
 
     const x = rect.left + (TMP_ORIGIN_C.x * 0.5 + 0.5) * rect.width;
@@ -1240,7 +952,6 @@ function CrateScene(p: {
     const anim = animMap.current.get(item.id);
     const rotX = isH ? 0 : (anim?.rotX ?? REST_RX);
 
-    // Send crate camera metrics + live occluder boxes so Inspect matches depth & clips behind the stopper
     const unitPx = isH ? size.height / H_WORLD_H : 1;
     const worldW = isH ? size.width / unitPx : size.width;
     const camDistPx = isH
@@ -1277,7 +988,6 @@ function CrateScene(p: {
       slotY = posY - (H / 2) * Math.cos(rotX) - camera.position.y;
       slotZ = tz - (H / 2) * Math.sin(rotX);
 
-      // Visible sleeves sitting in front of sleeve i (larger index => lower Y => closer to viewer)
       const lastOccIdx = Math.min(itemsRef.current.length - 1, i + 6);
       for (let j = i + 1; j <= lastOccIdx; j++) {
         const gj = groupRefs.current[j];
@@ -1289,12 +999,11 @@ function CrateScene(p: {
           z: sj.tz - (H / 2) * Math.sin(sj.rotX),
           w: W,
           h: H,
-          d: THICK_V,
+          d: THICK,
           rotX: sj.rotX,
         });
       }
 
-      // Stopper (bookend) standing directly in front of the last sleeve
       const bk = bookendRef.current;
       if (bk && itemsRef.current.length > 0) {
         occluders.push({
@@ -1309,7 +1018,7 @@ function CrateScene(p: {
       }
     }
 
-    const origin = {
+    return {
       x,
       y,
       size: sizePx,
@@ -1324,7 +1033,6 @@ function CrateScene(p: {
       slotW: W,
       occluders,
     };
-    return origin;
   }, [gl, camera, isH, size.width, size.height]);
 
   const pickSleeveAtClient = useCallback((clientX: number, clientY: number, includeHiddenId?: string | null): number | null => {
@@ -1384,7 +1092,6 @@ function CrateScene(p: {
     return pickSleeveAtClient(pt.x, pt.y, id) === i;
   }, [lastPointerRef, wellRef, pickSleeveAtClient]);
 
-  // Trigger shadow proxy flight and decide whether to collapse immediately on exit based on live hover
   useEffect(() => {
     const prevPhase = prevPhaseRef.current;
     prevPhaseRef.current = inspectPhase;
@@ -1419,7 +1126,6 @@ function CrateScene(p: {
     }
   }, [inspectPhase, inspectedId, isH, isPointerOverSlot, ignorePointer]);
 
-  // Reconcile hover right when Inspect closes unless the live cursor is directly over a sleeve
   useEffect(() => {
     const prev = prevInspectedIdRef.current;
     prevInspectedIdRef.current = inspectedId;
@@ -1449,28 +1155,14 @@ function CrateScene(p: {
       const i = itemsRef.current.findIndex((x) => x.id === id);
       return i >= 0 ? measureOrigin(i) ?? null : null;
     };
-    return () => {
-      originGetterRef.current = null;
-    };
+    return () => { originGetterRef.current = null; };
   }, [originGetterRef, measureOrigin]);
 
   useEffect(() => {
     invalidate();
   }, [
-    invalidate,
-    p.open,
-    items,
-    hoverIdx,
-    inspectedId,
-    inspectPhase,
-    hideInspected,
-    quietHideId,
-    paused,
-    hiddenSet,
-    activeOnPlatterId,
-    flyingId,
-    p.idx,
-    p.arts,
+    invalidate, p.open, items, hoverIdx, inspectedId, inspectPhase, hideInspected,
+    paused, hiddenSet, activeOnPlatterId, flyingId, p.idx, p.arts,
   ]);
 
   useEffect(() => {
@@ -1483,7 +1175,7 @@ function CrateScene(p: {
     const unitPx = size.height / H_WORLD_H;
     const worldW = size.width / unitPx;
     const dist = horizontalDist(worldW, H_WORLD_H);
-    const faceZ = FLAT_REST_Z + THICK_H / 2;
+    const faceZ = FLAT_REST_Z + THICK / 2;
     const zScale = dist / (dist - faceZ);
     const leftOriginX = -worldW / 2 + LEFT_PAD_H;
 
@@ -1514,12 +1206,7 @@ function CrateScene(p: {
       const wx = leftOriginX + Math.max(0, i) * STEP_H_FLAT + W / 2;
       const sx = rect.left + rect.width / 2 + (wx - nextScroll) * unitPx * zScale;
       const sy = rect.top + rect.height / 2;
-      return {
-        trackId,
-        x: sx,
-        y: sy,
-        size: H * unitPx * zScale,
-      };
+      return { trackId, x: sx, y: sy, size: H * unitPx * zScale };
     });
 
     onDropTargetsRef.current?.(pendingDrop.seq, targets);
@@ -1577,11 +1264,7 @@ function CrateScene(p: {
       const toRx = pf.mode === "enter" ? 0 : slotRotX;
 
       proxy.visible = true;
-      proxy.position.set(
-        fromX + (toX - fromX) * e,
-        fromY + (toY - fromY) * e,
-        fromZ + (toZ - fromZ) * e
-      );
+      proxy.position.set(fromX + (toX - fromX) * e, fromY + (toY - fromY) * e, fromZ + (toZ - fromZ) * e);
       proxy.rotation.set(fromRx + (toRx - fromRx) * e, 0, 0);
     };
 
@@ -1602,7 +1285,7 @@ function CrateScene(p: {
 
         const isInspected = inspectedId === t.id;
         const holdOpenForInspect = isInspected && (inspectPhase !== "exit" || exitKeepOpenRef.current);
-        const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected) || quietHideId === t.id;
+        const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected);
 
         s.pos += (baseX - s.pos) * k;
         const targetZ = hoverIdx === i || holdOpenForInspect ? FLAT_HOVER_Z : FLAT_REST_Z;
@@ -1642,7 +1325,6 @@ function CrateScene(p: {
       return;
     }
 
-    // Vertical leaning crate mode (open right +X; disc peeks right once lifted above z=0)
     const origin = size.height / 2 - TOP_PAD;
     const dist = size.height / 2 / Math.tan((FOV * DEG) / 2);
     const maxEdgeX = (size.width / 2) * ((dist - 2) / dist) - 4;
@@ -1689,7 +1371,7 @@ function CrateScene(p: {
 
       const isExtractingThis = ex && exIdx === i;
       const isInspected = inspectedId === t.id;
-      const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected) || quietHideId === t.id;
+      const isSleeveHidden = hiddenSet.has(t.id) || (hideInspected && isInspected);
       const isDiscHidden = t.id === flyingId || t.id === activeOnPlatterId || isSleeveHidden;
       const liftedClear = s.rotX < 0.25 && s.tz > 1.0;
 
@@ -1734,7 +1416,7 @@ function CrateScene(p: {
       const last = map.get(items[count - 1].id)!;
       const openFrac = (REST_RX - last.rotX) / REST_RX;
       const bGap = BOOKEND_GAP + (GAP - BOOKEND_GAP) * openFrac;
-      const lastExtent = H * Math.cos(last.rotX) + (THICK_V / 2) * Math.sin(last.rotX);
+      const lastExtent = H * Math.cos(last.rotX) + (THICK / 2) * Math.sin(last.rotX);
       const rearY = last.pos - lastExtent - bGap;
       bookendRef.current.position.y = rearY - BOOKEND_THICK / 2;
     }
@@ -1751,13 +1433,11 @@ function CrateScene(p: {
         grp.updateWorldMatrix(true, true);
         camera.updateMatrixWorld();
 
-        grp.getWorldPosition(TMP_SLOT).project(camera);
-        TMP_SLOT_R.set(W / 2, -H / 2, THICK_V / 2).applyMatrix4(grp.matrixWorld).project(camera);
+        TMP_SLOT_R.set(W / 2, -H / 2, THICK / 2).applyMatrix4(grp.matrixWorld).project(camera);
         dm.getWorldPosition(TMP_DISC).project(camera);
         TMP_EDGE.set(DISC_R, 0, 0).applyMatrix4(dm.matrixWorld).project(camera);
 
         const rect = gl.domElement.getBoundingClientRect();
-        const slotTopY = rect.top + (-TMP_SLOT.y * 0.5 + 0.5) * rect.height;
         const slotRightX = rect.left + (TMP_SLOT_R.x * 0.5 + 0.5) * rect.width;
         const cx = rect.left + (TMP_DISC.x * 0.5 + 0.5) * rect.width;
         const cy = rect.top + (-TMP_DISC.y * 0.5 + 0.5) * rect.height;
@@ -1766,14 +1446,7 @@ function CrateScene(p: {
 
         dm.visible = false;
         extractRef.current = null;
-        onLaunchRef.current?.(exIdx, {
-          trackId: t.id,
-          x: cx,
-          y: cy,
-          size: sizePx,
-          slotTopY,
-          slotRightX,
-        });
+        onLaunchRef.current?.(exIdx, { trackId: t.id, x: cx, y: cy, size: sizePx, slotRightX });
       }
     }
   });
@@ -1781,13 +1454,12 @@ function CrateScene(p: {
   return (
     <>
       <BinCrate count={items.length} isH={isH} bookendRef={bookendRef} />
-      {/* Invisible shadow-casting proxy synced to Inspect enter/exit so real crate shadows never pop */}
       <mesh ref={shadowProxyRef} visible={false} castShadow raycast={NO_RAYCAST}>
-        <boxGeometry args={[W, H, isH ? THICK_H : THICK_V]} />
+        <boxGeometry args={[W, H, THICK]} />
         <meshBasicMaterial colorWrite={false} depthWrite={false} />
       </mesh>
       {items.map((item, i) => {
-        const isSleeveHidden = hiddenSet.has(item.id) || (hideInspected && inspectedId === item.id) || quietHideId === item.id;
+        const isSleeveHidden = hiddenSet.has(item.id) || (hideInspected && inspectedId === item.id);
         const isDiscHidden = isSleeveHidden || (!isH && (item.id === flyingId || item.id === activeOnPlatterId));
         return (
           <Sleeve3D
@@ -1829,13 +1501,10 @@ export default function QueueBin(p: Props) {
     orientation = "vertical",
     variant = "tray",
     title = orientation === "horizontal" ? "Queue Rail" : "Queue",
-    emptyText = orientation === "horizontal"
-      ? "Rail empty — queue an album above to stage discs."
-      : "Nothing queued.",
+    emptyText = "Nothing queued.",
     inspectedId = null,
     inspectPhase = "closed",
     hideInspected = true,
-    quietHideId = null,
     paused = false,
     fmt,
   } = p;
@@ -1861,15 +1530,10 @@ export default function QueueBin(p: Props) {
 
   useEffect(() => () => grooveTex.dispose(), [grooveTex]);
 
-  // Keep live pointer coordinates while open/inspecting so closing Inspect checks real hover cleanly
   useEffect(() => {
     if (!open && !inspectedId) return;
-    const onMove = (e: PointerEvent) => {
-      lastPointerRef.current = { x: e.clientX, y: e.clientY };
-    };
-    const onLeave = () => {
-      lastPointerRef.current = null;
-    };
+    const onMove = (e: PointerEvent) => { lastPointerRef.current = { x: e.clientX, y: e.clientY }; };
+    const onLeave = () => { lastPointerRef.current = null; };
     window.addEventListener("pointermove", onMove, { passive: true });
     document.addEventListener("pointerleave", onLeave);
     window.addEventListener("blur", onLeave);
@@ -1887,7 +1551,6 @@ export default function QueueBin(p: Props) {
     }
   }, [inspectedId]);
 
-  // Allow Play action inside Inspect view to trigger the crate-to-platter disc flight
   useEffect(() => {
     if (isH || !p.extractReq || handledExtractSeq.current === p.extractReq.seq) return;
     handledExtractSeq.current = p.extractReq.seq;
@@ -2048,7 +1711,6 @@ export default function QueueBin(p: Props) {
               inspectedId={inspectedId}
               inspectPhase={inspectPhase}
               hideInspected={hideInspected}
-              quietHideId={quietHideId}
               paused={paused}
               activeOnPlatterId={p.activeOnPlatterId ?? null}
               flyingId={p.flyingId ?? null}

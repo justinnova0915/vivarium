@@ -1,6 +1,7 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { drawGrooveCanvas, drawLabelCanvas, easeInOutCubic, easeOutCubic, makeSheenTex } from "./media";
 
 export type Spin = { angle: number; speed: number; scrubbing: boolean };
 export const platterRadius = (w: number, h: number) => Math.min(w, h) * 0.34;
@@ -8,62 +9,17 @@ export const platterRadius = (w: number, h: number) => Math.min(w, h) * 0.34;
 const DEPTH = 14;
 const PLATTER_TOP = -9;
 const LIFT = 170;
-const RPM = (100 / 3) * (Math.PI / 30); // 33 1/3 rpm in rad/s
-const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const RPM = (100 / 3) * (Math.PI / 30);
 const easeIn = (t: number) => t * t * t;
-const out = (t: number) => 1 - Math.pow(1 - t, 3);
-
 
 function grooveTex(bandFracs: number[]) {
   const c = document.createElement("canvas");
-  c.width = c.height = 1024;
-  const g = c.getContext("2d")!;
-  g.fillStyle = "#101010";
-  g.fillRect(0, 0, 1024, 1024);
-
-  const rInner = 190;
-  const rOuter = 500;
-  const span = rOuter - rInner;
-
-  for (let r = rInner; r < rOuter; r += 2.2) {
-    const h = Math.abs(Math.sin(r * 12.9898) * 43758.5453) % 1;
-    g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * h})`;
-    g.beginPath();
-    g.arc(512, 512, r, 0, 7);
-    g.stroke();
-  }
-
-  // Real proportional silent track bands: track 01 starts at the outer edge and spirals inward
-  if (bandFracs.length > 0) {
-    g.strokeStyle = "rgba(0,0,0,0.88)";
-    g.lineWidth = 5;
-    for (const f of bandFracs) {
-      if (f <= 0 || f >= 1) continue;
-      const r = rOuter - f * span;
-      g.beginPath();
-      g.arc(512, 512, r, 0, 7);
-      g.stroke();
-    }
-  }
-
+  drawGrooveCanvas(c, bandFracs, { size: 1024, rIn: 190, rOut: 500, bandAlpha: 0.88, rim: false });
   const t = new THREE.CanvasTexture(c);
   t.anisotropy = 8;
   return t;
 }
 
-function sheenTex() {
-  const c = document.createElement("canvas");
-  c.width = c.height = 512;
-  const g = c.getContext("2d")!;
-  const k = g.createConicGradient(0, 256, 256);
-  const stops: [number, number][] = [[0, 0], [0.08, 0.5], [0.16, 0], [0.5, 0], [0.58, 0.5], [0.66, 0], [1, 0]];
-  stops.forEach(([p, a]) => k.addColorStop(p, `rgba(255,255,255,${a})`));
-  g.fillStyle = k;
-  g.fillRect(0, 0, 512, 512);
-  return new THREE.CanvasTexture(c);
-}
-
-// platter top: strobe dots + fine ticks printed on the rim
 function platterTex() {
   const c = document.createElement("canvas");
   c.width = c.height = 1024;
@@ -89,43 +45,9 @@ function platterTex() {
   return t;
 }
 
-function arcText(g: CanvasRenderingContext2D, text: string, r: number, mid: number, bottom: boolean) {
-  let chars = [...text];
-  const width = (cs: string[]) => cs.reduce((a, ch) => a + g.measureText(ch).width, 0) / r;
-  while (chars.length > 3 && width(chars) > 2.5) chars = [...chars.slice(0, -2), "…"];
-  const w = chars.map((ch) => g.measureText(ch).width);
-  let a = bottom ? mid + width(chars) / 2 : mid - width(chars) / 2;
-  chars.forEach((ch, i) => {
-    const half = w[i] / 2 / r;
-    a += bottom ? -half : half;
-    g.save();
-    g.translate(256 + Math.cos(a) * r, 256 + Math.sin(a) * r);
-    g.rotate(a + (bottom ? -Math.PI / 2 : Math.PI / 2));
-    g.fillText(ch, 0, 0);
-    g.restore();
-    a += bottom ? -half : half;
-  });
-}
-
-// plain "test pressing" label for tracks that have no real art anywhere
 function labelTex(artist: string, title: string) {
   const c = document.createElement("canvas");
-  c.width = c.height = 512;
-  const g = c.getContext("2d")!;
-  g.fillStyle = "#ecebe6";
-  g.fillRect(0, 0, 512, 512);
-  g.fillStyle = "#171716";
-  g.font = "600 30px 'Helvetica Neue', Arial, sans-serif";
-  g.textAlign = "center";
-  g.textBaseline = "middle";
-  arcText(g, title, 190, -Math.PI / 2, false);
-  if (artist) {
-    g.font = "400 26px 'Helvetica Neue', Arial, sans-serif";
-    arcText(g, artist, 190, Math.PI / 2, true);
-  }
-  g.beginPath();
-  g.arc(256, 256, 7, 0, 7);
-  g.fill();
+  drawLabelCanvas(c, null, title, artist, { size: 512, spindleR: 7, spindleColor: "#171716", border: false });
   return new THREE.CanvasTexture(c);
 }
 
@@ -146,7 +68,7 @@ function useTex(url: string | null) {
       const im = tex.image as HTMLImageElement;
       const a = im.width / im.height;
       tex.center.set(0.5, 0.5);
-      if (a > 1) tex.repeat.set(1 / a, 1); // centre-crop wide images to a square
+      if (a > 1) tex.repeat.set(1 / a, 1);
       else tex.repeat.set(1, a);
       setT(tex);
     });
@@ -170,11 +92,11 @@ type WorldProps = {
   onSeated: () => void;
 };
 
-
 function Faceplate({ R }: { R: number }) {
   const { size } = useThree();
   const geo = useMemo(() => {
-    const w = size.width, h = size.height;
+    const w = size.width;
+    const h = size.height;
     const s = new THREE.Shape();
     s.moveTo(-w / 2, -h / 2);
     s.lineTo(w / 2, -h / 2);
@@ -234,8 +156,8 @@ function Deck({
   });
 
   const bandSig = bandFracs.map((f) => f.toFixed(4)).join(",");
-  const tex = useMemo(() => grooveTex(bandFracs), [bandSig]); // eslint-disable-line react-hooks/exhaustive-deps
-  const sheen = useMemo(sheenTex, []);
+  const tex = useMemo(() => grooveTex(bandFracs), [bandSig]);
+  const sheen = useMemo(() => makeSheenTex(0.5), []);
   const pTex = useMemo(platterTex, []);
   const artTex = useTex(art);
   const txtTex = useMemo(() => labelTex(artist, title), [artist, title]);
@@ -273,7 +195,10 @@ function Deck({
       }
     }
 
-    let x = 0, y = 0, z = 0, tilt = 0, sc = 1;
+    let y = 0;
+    let z = 0;
+    let tilt = 0;
+    let sc = 1;
     if (st.phase === "eject") {
       st.t += dt / 0.34;
       const p = Math.min(st.t, 1);
@@ -290,7 +215,7 @@ function Deck({
       }
     } else if (st.phase === "lift") {
       st.t += dt / 0.5;
-      const k = ease(Math.min(st.t, 1));
+      const k = easeInOutCubic(Math.min(st.t, 1));
       z = k * LIFT;
       tilt = k * 0.18;
       sc = 1 + (z / LIFT) * 0.06;
@@ -301,7 +226,7 @@ function Deck({
       }
     } else if (st.phase === "drop") {
       st.t += dt / 0.6;
-      const k = out(Math.min(st.t, 1));
+      const k = easeOutCubic(Math.min(st.t, 1));
       z = (1 - k) * LIFT;
       tilt = (1 - k) * 0.18;
       sc = 1 + (z / LIFT) * 0.06;
@@ -323,7 +248,7 @@ function Deck({
     if (!sp.scrubbing) sp.angle += sp.speed * dt;
 
     lift.current.visible = st.has;
-    lift.current.position.set(x, y, base + z);
+    lift.current.position.set(0, y, base + z);
     lift.current.rotation.x = tilt;
     lift.current.scale.setScalar(sc);
     rot.current.rotation.z = -sp.angle;

@@ -1,14 +1,14 @@
 // Tauri-free logic: folder scan, tag + cover reading, online cover lookup.
 use image::{imageops, DynamicImage, ImageFormat, RgbImage};
 use lofty::{file::{AudioFile, TaggedFileExt}, picture::PictureType, probe::Probe, tag::Accessor};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
 use walkdir::WalkDir;
 
 const EXTS: [&str; 7] = ["mp3", "flac", "m4a", "wav", "ogg", "opus", "aac"];
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct TrackInfo {
     pub path: String,
     pub file_name: String,

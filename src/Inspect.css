@@ -1,4 +1,3 @@
-/* Persistent overlay — hidden with visibility + pointer-events when closed so WebGL stays warm */
 .insp-overlay {
   position: fixed;
   inset: 0;
@@ -15,7 +14,6 @@
   visibility: visible;
 }
 
-/* Dedicated opacity layer behind the WebGL canvas (never animate background-color on canvas parent) */
 .insp-scrim {
   position: fixed;
   inset: 0;
@@ -48,7 +46,6 @@
   touch-action: none;
 }
 
-/* Top chrome — fully isolated from App.css .btn rules */
 .insp-top {
   position: fixed;
   top: 32px;
@@ -96,7 +93,6 @@
   border-right: 1px solid rgba(23, 23, 22, 0.18);
 }
 
-/* Bottom inspection dock */
 .insp-dock {
   position: fixed;
   left: 40px;

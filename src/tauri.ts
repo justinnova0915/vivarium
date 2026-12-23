@@ -23,6 +23,9 @@ export const browserFiles = new Map<string, File>();
 
 export const pickFolder = async () => (await open({ directory: true })) as string | null;
 export const scan = (path: string) => invoke<RawTrack[]>("scan_folder", { path });
+export const loadLibrary = () => invoke<RawTrack[]>("load_library");
+export const addFolder = (path: string) => invoke<RawTrack[]>("add_folder", { path });
+export const removeFolder = (path: string) => invoke<RawTrack[]>("remove_folder", { path });
 export const fetchArt = (artist: string, title: string, album: string, attempt: number) =>
   invoke<{ path: string; index: number } | null>("fetch_art", { artist, title, album, attempt });
 export const importArt = (src: string) => invoke<string>("import_art", { src });

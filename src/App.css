@@ -158,12 +158,27 @@ button, input { font: inherit; color: inherit; }
 
 
 .flap { display: flex; gap: 2px; margin-bottom: 4px; }
-.cell { position: relative; width: 16px; height: 26px; background: var(--ink); color: var(--plate); display: grid; place-items: center; overflow: hidden; }
-.cell.blank { opacity: 0.12; }
+.cell {
+  position: relative;
+  width: 16px;
+  height: 26px;
+  background: var(--ink);
+  color: var(--plate);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  opacity: 1;
+  transition: width 0.16s cubic-bezier(0.2, 0.9, 0.3, 1), opacity 0.14s ease, margin-left 0.16s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.cell.entering,
+.cell.exiting {
+  width: 0;
+  opacity: 0;
+  margin-left: -2px;
+}
 .cell::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--plate); opacity: 0.35; }
 .cell b { font-weight: 500; font-size: 15px; animation: flip 0.05s linear; transform-origin: 50% 50%; }
 @keyframes flip { 0% { transform: scaleY(0.2); } 100% { transform: scaleY(1); } }
-
 .x, .link { background: none; border: 0; cursor: pointer; text-decoration: underline; padding: 4px; opacity: 0.6; }
 .x:hover, .link:hover { opacity: 1; }
 .empty { opacity: 0.6; }

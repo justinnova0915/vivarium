@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Scene, { platterRadius } from "./Scene";
 import type { Spin } from "./Scene";
@@ -8,14 +8,19 @@ import Library from "./Library";
 import type { AlbumGroup, LibraryTrack, QueueLaunch, RepeatMode } from "./Library";
 import Inspect from "./Inspect";
 import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./Inspect";
+import { Flap, FLAP_MAX } from "./Flap";
+import { FlyingDisc } from "./FlyingDisc";
+import type { Transfer } from "./FlyingDisc";
+import { fmt, Instruments } from "./Instruments";
+import type { AudioGraph } from "./Instruments";
+import { prefersReducedMotion } from "./media";
 import { parseName } from "./parse";
-import { AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, pickFolder, scan } from "./tauri";
+import { addFolder, AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, loadLibrary, pickFolder } from "./tauri";
 import type { RawTrack } from "./tauri";
 import "./App.css";
 
 type Track = LibraryTrack;
 type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
-type Graph = { ctx: AudioContext; an: AnalyserNode; anL: AnalyserNode; anR: AnalyserNode };
 type QueueItem =
   | { kind: "release"; id: string; name: string; tracks: Track[]; artKey: string }
   | { kind: "single"; id: string; name: string; tracks: [Track]; artKey: string };
@@ -24,536 +29,11 @@ type InspectedTarget =
   | { source: "library"; albumName: string; origin?: InspectOrigin }
   | { source: "queue"; id: string; origin?: InspectOrigin };
 
-type Transfer = {
-  id: number;
-  itemId: string;
-  trackIdx: number;
-  artKey: string;
-  origin: DiscLaunch;
-  title: string;
-  artist: string;
-  targetX: number;
-  targetY: number;
-  targetSize: number;
-  phase: "fly" | "fade";
-};
-
 const AUDIO = /\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i;
 const SECS_PER_REV = 6;
-const SET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-/";
-const FLAP_MAX = 20;
-const RPM = (100 / 3) * (Math.PI / 30);
-const PULL_MS = 260;
-const ARC_MS = 540;
 const FADE_MS = 100;
 const LAND_FALLBACK_MS = 650;
-
-const fmt = (s: number) => {
-  if (!isFinite(s) || s < 0) s = 0;
-  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
-};
-const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
-const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-const prefersReducedMotion = () =>
-  typeof window !== "undefined" &&
-  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const releaseId = (a: AlbumGroup) => `rel:${a.name}:${a.tracks[0]?.key ?? ""}`;
-
-function drawArcText(g: CanvasRenderingContext2D, text: string, cx: number, cy: number, r: number, mid: number, bottom: boolean) {
-  let chars = [...text];
-  const width = (cs: string[]) => cs.reduce((a, ch) => a + g.measureText(ch).width, 0) / r;
-  while (chars.length > 3 && width(chars) > 2.5) chars = [...chars.slice(0, -2), "…"];
-  const w = chars.map((ch) => g.measureText(ch).width);
-  let a = bottom ? mid + width(chars) / 2 : mid - width(chars) / 2;
-  chars.forEach((ch, i) => {
-    const half = w[i] / 2 / r;
-    a += bottom ? -half : half;
-    g.save();
-    g.translate(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
-    g.rotate(a + (bottom ? -Math.PI / 2 : Math.PI / 2));
-    g.fillText(ch, 0, 0);
-    g.restore();
-    a += bottom ? -half : half;
-  });
-}
-
-function drawVinylDisc(c: HTMLCanvasElement, title: string, artist: string, img: HTMLImageElement | null, targetSize: number) {
-  const S = 1024;
-  const cx = S / 2;
-  const cy = S / 2;
-  const grooveScale = 0.995;
-  const labelR = cx * 0.3;
-  const spindleR = Math.max(4, (4 / Math.max(40, targetSize / 2)) * cx);
-
-  c.width = S;
-  c.height = S;
-  const g = c.getContext("2d")!;
-  g.clearRect(0, 0, S, S);
-
-  g.fillStyle = "#101010";
-  g.beginPath();
-  g.arc(cx, cy, cx, 0, Math.PI * 2);
-  g.fill();
-
-  for (let r = 190; r < 500; r += 2.2) {
-    const h = Math.abs(Math.sin(r * 12.9898) * 43758.5453) % 1;
-    g.strokeStyle = `rgba(255,255,255,${0.025 + 0.04 * h})`;
-    g.lineWidth = 1;
-    g.beginPath();
-    g.arc(cx, cy, r * grooveScale, 0, Math.PI * 2);
-    g.stroke();
-  }
-
-  g.strokeStyle = "#2a2a2a";
-  g.lineWidth = cx * (0.995 - 0.982);
-  g.beginPath();
-  g.arc(cx, cy, cx * ((0.995 + 0.982) / 2), 0, Math.PI * 2);
-  g.stroke();
-
-  g.save();
-  g.beginPath();
-  g.arc(cx, cy, labelR, 0, Math.PI * 2);
-  g.clip();
-  if (img && img.naturalWidth > 0) {
-    const ir = img.naturalWidth / img.naturalHeight;
-    let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight;
-    if (ir > 1) {
-      sw = img.naturalHeight;
-      sx = (img.naturalWidth - sw) / 2;
-    } else {
-      sh = img.naturalWidth;
-      sy = (img.naturalHeight - sh) / 2;
-    }
-    g.drawImage(img, sx, sy, sw, sh, cx - labelR, cy - labelR, labelR * 2, labelR * 2);
-  } else {
-    g.fillStyle = "#ecebe6";
-    g.fillRect(cx - labelR, cy - labelR, labelR * 2, labelR * 2);
-    g.fillStyle = "#171716";
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    const fScale = labelR / 256;
-    g.font = `600 ${30 * fScale}px 'Helvetica Neue', Arial, sans-serif`;
-    drawArcText(g, title, cx, cy, 190 * fScale, -Math.PI / 2, false);
-    if (artist) {
-      g.font = `400 ${26 * fScale}px 'Helvetica Neue', Arial, sans-serif`;
-      drawArcText(g, artist, cx, cy, 190 * fScale, Math.PI / 2, true);
-    }
-  }
-  g.restore();
-
-  g.fillStyle = "#e8e7e3";
-  g.beginPath();
-  g.arc(cx, cy, spindleR, 0, Math.PI * 2);
-  g.fill();
-}
-
-function FlyingDisc({
-  transfer,
-  artUrl,
-  spin,
-  onLand,
-}: {
-  transfer: Transfer;
-  artUrl: string | null;
-  spin: React.MutableRefObject<Spin>;
-  onLand: (id: number, itemId: string, trackIdx: number) => void;
-}) {
-  const maskRef = useRef<HTMLDivElement>(null);
-  const discWrapRef = useRef<HTMLDivElement>(null);
-  const spinRef = useRef<HTMLCanvasElement>(null);
-  const shadowRef = useRef<HTMLDivElement>(null);
-  const onLandRef = useRef(onLand);
-  const transferRef = useRef(transfer);
-  const spinRefObj = useRef(spin);
-  const spinRadRef = useRef(0);
-  const landedRef = useRef(false);
-  const [img, setImg] = useState<HTMLImageElement | null>(null);
-
-  onLandRef.current = onLand;
-  transferRef.current = transfer;
-  spinRefObj.current = spin;
-
-  const baseSize = transfer.targetSize;
-  const shadowSize = baseSize * 1.18;
-  const half = baseSize / 2;
-  const shHalf = shadowSize / 2;
-
-  useEffect(() => {
-    if (!artUrl) {
-      setImg(null);
-      return;
-    }
-    let dead = false;
-    const el = new Image();
-    if (!artUrl.startsWith("blob:") && !artUrl.startsWith("data:")) el.crossOrigin = "anonymous";
-    el.onload = () => { if (!dead) setImg(el); };
-    el.src = artUrl;
-    return () => { dead = true; };
-  }, [artUrl]);
-
-  useEffect(() => {
-    if (!spinRef.current) return;
-    drawVinylDisc(spinRef.current, transfer.title, transfer.artist, img, transfer.targetSize);
-  }, [transfer.id, transfer.title, transfer.artist, transfer.targetSize, img]);
-
-  useEffect(() => {
-    landedRef.current = false;
-    spinRadRef.current = 0;
-    const start = performance.now();
-    let prev = start;
-    let raf = 0;
-
-    const o0 = transferRef.current.origin;
-    const rOrigin = o0.size / 2;
-    const rightEdge = o0.slotRightX ?? o0.x + rOrigin;
-    const projLeft = (deg: number) => {
-      const rad = (deg * Math.PI) / 180;
-      return rOrigin * Math.cos(rad) * (900 / (900 + rOrigin * Math.sin(rad)));
-    };
-    const projRight = (deg: number) => {
-      const rad = (deg * Math.PI) / 180;
-      return rOrigin * Math.cos(rad) * (900 / (900 - rOrigin * Math.sin(rad)));
-    };
-    // Pull out the right (+X) sleeve mouth and tilt around Y if near the right edge of the window
-    let pullTilt = 46;
-    let pullEndX = rightEdge + projLeft(pullTilt) + 4;
-    if (pullEndX + projRight(pullTilt) > window.innerWidth - 14) {
-      pullTilt = 64;
-      const desired = rightEdge + projLeft(pullTilt) + 2;
-      const maxInside = window.innerWidth - projRight(pullTilt) - 10;
-      pullEndX = Math.max(o0.x + 28, Math.min(maxInside, desired));
-    }
-    const initClipLeft = Math.max(0, rightEdge);
-
-    const frame = (now: number) => {
-      const tr = transferRef.current;
-      const dt = Math.min(0.05, (now - prev) / 1000);
-      prev = now;
-      const elapsed = now - start;
-
-      const wrap = discWrapRef.current;
-      const disc = spinRef.current;
-      const sh = shadowRef.current;
-      const mask = maskRef.current;
-      if (!wrap || !disc || !sh || !mask) {
-        raf = requestAnimationFrame(frame);
-        return;
-      }
-
-      const o = tr.origin;
-      let cx = o.x, cy = o.y, size = o.size, rotY = 0, lift = 0, shadowAlpha = 0;
-
-      if (elapsed < PULL_MS) {
-        const e = easeOutCubic(Math.min(1, elapsed / PULL_MS));
-        cx = o.x + (pullEndX - o.x) * e;
-        rotY = pullTilt * e;
-        mask.style.clipPath = `inset(0px 0px 0px ${initClipLeft}px)`;
-      } else if (elapsed < PULL_MS + ARC_MS) {
-        const p = Math.min(1, (elapsed - PULL_MS) / ARC_MS);
-        const e = easeInOutCubic(p);
-        const p0x = pullEndX, p0y = o.y, p2x = tr.targetX, p2y = tr.targetY;
-        const cpx = (p0x + p2x) * 0.5 + 48;
-        const cpy = Math.min(p0y, p2y) - 64;
-        const omt = 1 - e;
-        cx = omt * omt * p0x + 2 * omt * e * cpx + e * e * p2x;
-        cy = omt * omt * p0y + 2 * omt * e * cpy + e * e * p2y;
-        size = o.size + (tr.targetSize - o.size) * e;
-        rotY = pullTilt * (1 - easeOutCubic(Math.min(1, p / 0.65)));
-        lift = Math.sin(p * Math.PI);
-        spinRadRef.current += (0.7 + (RPM - 0.7) * e) * dt;
-        mask.style.clipPath = "none";
-        shadowAlpha = 0.46 * lift;
-      } else {
-        cx = tr.targetX;
-        cy = tr.targetY;
-        size = tr.targetSize;
-        spinRadRef.current += RPM * dt;
-        mask.style.clipPath = "none";
-        if (!landedRef.current) {
-          landedRef.current = true;
-          spinRefObj.current.current.angle = spinRadRef.current;
-          spinRefObj.current.current.speed = RPM;
-          onLandRef.current(tr.id, tr.itemId, tr.trackIdx);
-        }
-      }
-
-      const drawnSize = size * (1 + 0.06 * lift);
-      const sc = drawnSize / tr.targetSize;
-      const bHalf = tr.targetSize / 2;
-      const sHalf = (tr.targetSize * 1.18) / 2;
-
-      wrap.style.transform = `translate3d(${cx - bHalf}px, ${cy - bHalf}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${sc})`;
-      disc.style.transform = `rotate(${(spinRadRef.current * 180) / Math.PI}deg)`;
-      sh.style.opacity = String(shadowAlpha);
-      sh.style.transform = `translate3d(${cx - sHalf + 3 + 22 * lift}px, ${cy - sHalf + 4 + 30 * lift}px, 0) perspective(900px) rotateY(${rotY}deg) scale(${sc * (0.97 + 0.08 * lift)})`;
-
-      raf = requestAnimationFrame(frame);
-    };
-
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
-  }, [transfer.id]);
-
-  const initSc = transfer.origin.size / baseSize;
-  const initClipLeft = Math.max(0, transfer.origin.slotRightX ?? transfer.origin.x + transfer.origin.size / 2);
-  const initClip = `inset(0px 0px 0px ${initClipLeft}px)`;
-
-  return (
-    <div className={"fly-layer" + (transfer.phase === "fade" ? " fade" : "")}>
-      <div ref={maskRef} className="fly-mask" style={{ clipPath: initClip }}>
-        <div
-          ref={shadowRef}
-          className="fly-shadow"
-          style={{ width: shadowSize, height: shadowSize, opacity: 0, transform: `translate3d(${transfer.origin.x - shHalf}px, ${transfer.origin.y - shHalf}px, 0) scale(${initSc})` }}
-        />
-        <div
-          ref={discWrapRef}
-          className="fly-disc-wrap"
-          style={{ width: baseSize, height: baseSize, transform: `translate3d(${transfer.origin.x - half}px, ${transfer.origin.y - half}px, 0) scale(${initSc})` }}
-        >
-          <canvas ref={spinRef} className="fly-disc" />
-          <div className="fly-sheen" />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function Cell({ ch, delay }: { ch: string; delay: number }) {
-  const [shown, setShown] = useState(ch);
-  const [k, setK] = useState(0);
-  useEffect(() => {
-    if (shown === ch) return;
-    let n = 0, id = 0;
-    const t = window.setTimeout(() => {
-      id = window.setInterval(() => {
-        n++;
-        setK((x) => x + 1);
-        if (n >= 6) {
-          setShown(ch);
-          clearInterval(id);
-        } else setShown(SET[Math.floor(Math.random() * SET.length)]);
-      }, 50);
-    }, delay);
-    return () => { clearTimeout(t); clearInterval(id); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ch]);
-  return (
-    <span className={"cell" + (shown === " " ? " blank" : "")}><b key={k}>{shown}</b></span>
-  );
-}
-
-function Flap({ text, base = 0, min = 5 }: { text: string; base?: number; min?: number }) {
-  const t = (text.length > FLAP_MAX ? text.slice(0, FLAP_MAX - 1) + "…" : text).toUpperCase();
-  const len = Math.max(min, [...t].length);
-  const cs = [...t];
-  return (
-    <div className="flap">
-      {Array.from({ length: len }, (_, i) => <Cell key={i} ch={cs[i] ?? " "} delay={base + i * 35} />)}
-    </div>
-  );
-}
-
-function Instruments(p: {
-  audio: HTMLAudioElement;
-  graph: React.MutableRefObject<Graph | null>;
-  spin: React.MutableRefObject<Spin>;
-  bandFracs: number[];
-  trackStartFrac: number;
-  trackSpanFrac: number;
-  releaseTotalDur: number;
-  onSeekReleaseFrac: (frac: number) => void;
-  R: number; w: number; h: number; s: number;
-}) {
-  const { audio, graph, spin, bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur, onSeekReleaseFrac, R, w, h, s } = p;
-  const [, tick] = useReducer((x: number) => x + 1, 0);
-  const meter = useRef<HTMLCanvasElement>(null);
-  const phase = useRef<HTMLCanvasElement>(null);
-  const scope = useRef<HTMLCanvasElement>(null);
-  const lv = useRef<number[]>(Array(16).fill(0));
-  const peak = useRef(-90);
-  const sRef = useRef(s);
-  sRef.current = s;
-
-  useEffect(() => {
-    let raf = 0;
-    const fit = (c: HTMLCanvasElement, cw: number, ch: number) => {
-      const d = (devicePixelRatio || 1) * sRef.current;
-      if (c.width !== Math.round(cw * d)) {
-        c.width = Math.round(cw * d);
-        c.height = Math.round(ch * d);
-      }
-      const g = c.getContext("2d")!;
-      g.setTransform(d, 0, 0, d, 0, 0);
-      g.clearRect(0, 0, cw, ch);
-      return g;
-    };
-    const loop = () => {
-      const gr = graph.current;
-      const an = gr?.an;
-      const mg = fit(meter.current!, 112, 168);
-      const pg = fit(phase.current!, 112, 112);
-      const sg = fit(scope.current!, 240, 64);
-
-      const f = new Uint8Array(an ? an.frequencyBinCount : 0);
-      const t = new Uint8Array(an ? an.fftSize : 0);
-      const tL = new Uint8Array(gr ? gr.anL.fftSize : 0);
-      const tR = new Uint8Array(gr ? gr.anR.fftSize : 0);
-
-      if (an && gr) {
-        an.getByteFrequencyData(f);
-        an.getByteTimeDomainData(t);
-        gr.anL.getByteTimeDomainData(tL);
-        gr.anR.getByteTimeDomainData(tR);
-      }
-
-      for (let b = 0; b < 16; b++) {
-        let v = 0;
-        if (an) {
-          const lo = Math.floor(2 * Math.pow(350, b / 16));
-          const hi = Math.max(lo + 1, Math.floor(2 * Math.pow(350, (b + 1) / 16)));
-          let sum = 0;
-          for (let i = lo; i < hi; i++) sum += f[i];
-          v = sum / (hi - lo) / 255;
-        }
-        lv.current[b] = Math.max(v, lv.current[b] - 0.025);
-        const lit = Math.round(Math.pow(lv.current[b], 1.4) * 24);
-        for (let k = 0; k < 24; k++) {
-          mg.fillStyle = k < lit ? (k >= 21 ? "#ff4f1f" : "#171716") : "rgba(23,23,22,.12)";
-          mg.fillRect(b * 7, 168 - (k + 1) * 7 + 1, 5, 5);
-        }
-      }
-
-      pg.strokeStyle = "rgba(23,23,22,.14)";
-      pg.lineWidth = 1;
-      pg.strokeRect(0.5, 0.5, 111, 111);
-      pg.beginPath();
-      pg.moveTo(56, 0); pg.lineTo(56, 112);
-      pg.moveTo(0, 56); pg.lineTo(112, 56);
-      pg.stroke();
-      pg.setLineDash([2, 3]);
-      pg.beginPath();
-      pg.moveTo(0, 0); pg.lineTo(112, 112);
-      pg.moveTo(112, 0); pg.lineTo(0, 112);
-      pg.stroke();
-      pg.setLineDash([]);
-
-      if (gr && tL.length) {
-        pg.strokeStyle = "rgba(23,23,22,.75)";
-        pg.lineWidth = 1;
-        pg.beginPath();
-        const step = Math.max(1, Math.floor(tL.length / 256));
-        for (let i = 0; i < tL.length; i += step) {
-          const l = (tL[i] - 128) / 128;
-          const r = (tR[i] - 128) / 128;
-          const x = 56 + (r - l) * 38;
-          const y = 56 - (r + l) * 38;
-          if (i === 0) pg.moveTo(x, y);
-          else pg.lineTo(x, y);
-        }
-        pg.stroke();
-      } else {
-        pg.fillStyle = "#171716";
-        pg.fillRect(55, 55, 2, 2);
-      }
-
-      sg.strokeStyle = "rgba(23,23,22,.25)";
-      sg.beginPath();
-      sg.moveTo(0, 32);
-      sg.lineTo(240, 32);
-      sg.stroke();
-      sg.strokeStyle = "#171716";
-      sg.beginPath();
-      let pk = 0;
-      for (let x = 0; x < 240; x++) {
-        const v = an ? (t[Math.floor((x / 240) * t.length)] - 128) / 128 : 0;
-        pk = Math.max(pk, Math.abs(v));
-        sg.lineTo(x, 32 - v * 30);
-      }
-      sg.stroke();
-      peak.current = Math.max(pk > 0.0001 ? 20 * Math.log10(pk) : -90, peak.current - 0.6);
-      tick();
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [graph]);
-
-  const dur = audio.duration || 0;
-  const el = audio.currentTime || 0;
-  const trackFrac = dur ? Math.min(1, el / dur) : 0;
-  const globalFrac = trackStartFrac + trackFrac * trackSpanFrac;
-  const boundaryTicks = useMemo(
-    () => new Set(bandFracs.map((f) => Math.round(f * 120) % 120)),
-    [bandFracs]
-  );
-
-  const cx = w / 2, cy = h / 2, r0 = R + 22;
-  const seek = (e: React.PointerEvent) => {
-    if (!releaseTotalDur && !dur) return;
-    const a = Math.atan2(e.clientY - cy, e.clientX - cx) + Math.PI / 2;
-    const f = (((a / (2 * Math.PI)) % 1) + 1) % 1;
-    onSeekReleaseFrac(f);
-  };
-
-  const sr = graph.current?.ctx.sampleRate;
-  const row = (k: string, v: string, u?: string) => (
-    <div key={k}>
-      <dt>{k}</dt>
-      <dd>{v}{u && <small>{u}</small>}</dd>
-    </div>
-  );
-
-  return (
-    <>
-      <svg className="ring" width={w} height={h}>
-        {Array.from({ length: 120 }, (_, i) => {
-          const major = i % 10 === 0;
-          const isBoundary = boundaryTicks.has(i);
-          const pos = i / 120;
-          const isPlayedTrack = pos < trackStartFrac;
-          const isCurrentProgress = pos >= trackStartFrac && pos < globalFrac;
-          const stroke = isCurrentProgress ? "#ff4f1f" : "#171716";
-          const strokeOpacity = isCurrentProgress ? 1 : isPlayedTrack ? 0.85 : isBoundary ? 0.9 : major ? 0.55 : 0.28;
-          const len = isBoundary ? 18 : major ? 14 : 7;
-
-          return (
-            <line
-              key={i}
-              x1={cx} y1={cy - r0} x2={cx} y2={cy - r0 - len}
-              transform={`rotate(${(i / 120) * 360} ${cx} ${cy})`}
-              stroke={stroke}
-              strokeOpacity={strokeOpacity}
-              strokeWidth={isBoundary ? 2.5 : major ? 2 : 1.5}
-            />
-          );
-        })}
-        <text x={cx} y={cy - r0 - 22} textAnchor="middle">000</text>
-        <text x={cx + r0 + 26} y={cy + 3} textAnchor="start">090</text>
-        <text x={cx} y={cy + r0 + 28} textAnchor="middle">180</text>
-        <text x={cx - r0 - 26} y={cy + 3} textAnchor="end">270</text>
-        <circle
-          className="seek" cx={cx} cy={cy} r={r0 + 8} fill="none" stroke="transparent" strokeWidth={34}
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId);
-            seek(e);
-          }}
-          onPointerMove={(e) => e.buttons && seek(e)}
-        />
-      </svg>
-      <dl className="read">
-        {row("Speed", ((spin.current.speed * 30) / Math.PI).toFixed(1), "rpm")}
-        {row("Rate", sr ? (sr / 1000).toFixed(1) : "-", sr ? "kHz" : "")}
-        {row("Elapsed", fmt(el))}
-        {row("Remaining", fmt(Math.max(0, dur - el)))}
-        {row("Peak", peak.current > -89 ? peak.current.toFixed(1) : "-inf", "dB")}
-      </dl>
-      <div className="meters"><canvas ref={meter} style={{ width: 112, height: 168 }} /><span>Spectrum</span></div>
-      <div className="phase"><canvas ref={phase} style={{ width: 112, height: 112 }} /><span>Phase (L/R)</span></div>
-      <div className="scope"><canvas ref={scope} style={{ width: 240, height: 64 }} /><span>Waveform</span></div>
-    </>
-  );
-}
 
 export default function App() {
   const [lib, setLib] = useState<Track[]>([]);
@@ -584,7 +64,7 @@ export default function App() {
   const [queueLaunch, setQueueLaunch] = useState<QueueLaunch | null>(null);
 
   const audio = useMemo(() => new Audio(), []);
-  const graph = useRef<Graph | null>(null);
+  const graph = useRef<AudioGraph | null>(null);
   const spin = useRef<Spin>({ angle: 0, speed: 0, scrubbing: false });
   const wantPlay = useRef(false);
   const seated = useRef(() => {});
@@ -662,7 +142,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     metaRef.current = meta;
-    try { localStorage.setItem("vivarium.meta", JSON.stringify(meta)); } catch {  }
+    try { localStorage.setItem("vivarium.meta", JSON.stringify(meta)); } catch {}
   }, [meta]);
   useEffect(() => {
     if (!note) return;
@@ -672,6 +152,14 @@ export default function App() {
   useEffect(() => () => {
     clearTimeout(landFallbackTimer.current);
     clearTimeout(fadeRemoveTimer.current);
+  }, []);
+
+  useEffect(() => {
+    loadLibrary()
+      .then((raws) => {
+        if (raws.length) ingest(raws, false);
+      })
+      .catch(() => {});
   }, []);
 
   const loadAudioFile = async (t: Track, seekSec: number | null = null) => {
@@ -933,7 +421,7 @@ export default function App() {
         p = f?.path ?? null;
       }
       if (p) setArt(t.key, await fileUrl(p, imageMime(p)));
-    } catch {  } finally {
+    } catch {} finally {
       busy.current.delete(t.key);
     }
   };
@@ -957,7 +445,6 @@ export default function App() {
   };
   useEffect(() => {
     if (curItem?.tracks[0]) ensureArt(curItem.tracks[0], true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [curItem?.artKey]);
 
   useEffect(() => {
@@ -978,7 +465,6 @@ export default function App() {
       .then((u) => (un = u))
       .catch(() => {});
     return () => un?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const albums = useMemo<AlbumGroup[]>(() => {
@@ -1009,7 +495,6 @@ export default function App() {
       }
     })();
     return () => { dead = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, lib]);
 
   const makeReleaseItem = (a: AlbumGroup): QueueItem => ({
@@ -1035,7 +520,7 @@ export default function App() {
     setView("listen");
   };
 
-  const ingest = (raws: RawTrack[]) => {
+  const ingest = (raws: RawTrack[], autoPlay = true) => {
     const rs = [...raws].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
     const tracks: Track[] = rs.map((r, i) => {
       const p = parseName(r.title || r.file_name);
@@ -1046,7 +531,10 @@ export default function App() {
         duration: r.duration || 0,
       };
     });
-    if (!tracks.length) return setNote("No audio files found in that folder.");
+    if (!tracks.length) {
+      if (autoPlay) setNote("No audio files found in that folder.");
+      return;
+    }
     triedOnline.current.clear();
     artsRef.current = {};
     setArts({});
@@ -1055,24 +543,26 @@ export default function App() {
     setInspectPhase("closed");
     setLib(tracks);
 
-    const groups = new Map<string, Track[]>();
-    tracks.forEach((t) => {
-      const k = t.album || t.folder || "Loose tracks";
-      const arr = groups.get(k) || [];
-      arr.push(t);
-      groups.set(k, arr);
-    });
-    const firstEntry = [...groups][0];
-    if (firstEntry) startAlbum({ name: firstEntry[0], tracks: firstEntry[1] });
+    if (autoPlay) {
+      const groups = new Map<string, Track[]>();
+      tracks.forEach((t) => {
+        const k = t.album || t.folder || "Loose tracks";
+        const arr = groups.get(k) || [];
+        arr.push(t);
+        groups.set(k, arr);
+      });
+      const firstEntry = [...groups][0];
+      if (firstEntry) startAlbum({ name: firstEntry[0], tracks: firstEntry[1] });
+    }
   };
   const loadFolder = async () => {
     try {
       const dir = await pickFolder();
       if (!dir) return;
-      ingest(await scan(dir));
-    } catch {
-      setNote("Native loader failed, using the browser picker.");
-      fileIn.current?.click();
+      ingest(await addFolder(dir), true);
+    } catch (err) {
+      console.error("Native loader error:", err);
+      setNote(`Native loader failed: ${String(err)}`);
     }
   };
   const loadViaInput = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1119,9 +609,8 @@ export default function App() {
     if (!it) return;
     const tIdx = nextTrackIdx !== undefined ? Math.max(0, Math.min(it.tracks.length - 1, nextTrackIdx)) : 0;
     if (i === idx) {
-      if (tIdx === safeTrackIdx) {
-        audio.play().catch(() => {});
-      } else {
+      if (tIdx === safeTrackIdx) audio.play().catch(() => {});
+      else {
         setTrackIdx(tIdx);
         loadAudioFile(it.tracks[tIdx]);
       }
@@ -1209,14 +698,8 @@ export default function App() {
     setInspected({ source: "queue", id: it.id, origin });
   };
 
-  const handleInspectPhaseChange = useCallback((phase: InspectPhase) => {
-    setInspectPhase(phase);
-  }, []);
-
-  const handleInspectSourceHidden = useCallback((hidden: boolean) => {
-    setSourceHidden(hidden);
-  }, []);
-
+  const handleInspectPhaseChange = useCallback((phase: InspectPhase) => setInspectPhase(phase), []);
+  const handleInspectSourceHidden = useCallback((hidden: boolean) => setSourceHidden(hidden), []);
   const handleInspectClose = useCallback(() => {
     setSourceHidden(false);
     setInspected(null);
@@ -1284,7 +767,6 @@ export default function App() {
       activeTrackIdx: inspectedQueueIdx === idx ? safeTrackIdx : undefined,
       inQueue: true,
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inspected, inspectedAlbum, inspectedQueueItem, inspectedQueueIdx, queue, idx, safeTrackIdx, curItem?.id, arts, meta]);
 
   const handleInspectPlay = (requestedTrackIdx = 0) => {
@@ -1418,7 +900,6 @@ export default function App() {
         }),
         activeTrackIdx: i === idx ? safeTrackIdx : 0,
       })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [queue, idx, safeTrackIdx, meta]
   );
 
@@ -1455,7 +936,11 @@ export default function App() {
           <Flap text={cur ? shownTitle : "no disc"} base={120} min={6} />
           {cur && shownTitle.length > FLAP_MAX && <p className="full">{shownTitle}</p>}
           <p className="album">
-            {cur ? [ci!.artist, ci!.feat && `feat. ${ci!.feat}`].filter(Boolean).join("  ") || "Unknown artist" : "Load a folder to begin"}
+            {cur
+              ? [ci!.artist, ci!.feat && `feat. ${ci!.feat}`].filter(Boolean).join("  ") || "Unknown artist"
+              : lib.length
+                ? "Open library to pick a disc"
+                : "Load a folder to begin"}
           </p>
           {curItem?.name && <p className="album sub">{curItem.kind === "single" ? `CUT · ${curItem.name}` : curItem.name}</p>}
           {cur && (
@@ -1505,7 +990,6 @@ export default function App() {
           onPointerMove={recMove}
           onPointerUp={recUp}
         />
-        {!cur && <button className="btn go load" onClick={loadFolder}>Load folder</button>}
         {note && <div className="note" style={{ zIndex: 50 }}>{note}</div>}
 
         <div className="transport">
