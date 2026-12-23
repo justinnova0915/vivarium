@@ -1,0 +1,166 @@
+.lib-shell {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  background: var(--plate);
+  color: var(--ink);
+  font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+.lib-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  height: 64px;
+  padding: 0 28px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 20px;
+  background: transparent;
+  border-bottom: none;
+  pointer-events: none;
+}
+
+.lib-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 300px;
+  pointer-events: auto;
+}
+
+.lib-search {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--well);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  outline: none;
+  box-shadow:
+    1px 1px 0 #b5b4ae,
+    2px 2px 0 #b5b4ae;
+  transition: background 0.1s;
+}
+
+.lib-search::placeholder {
+  color: rgba(23, 23, 22, 0.42);
+}
+
+.lib-search:focus {
+  background: #e2e1dc;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.lib-count {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: rgba(23, 23, 22, 0.5);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.lib-sorts {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  pointer-events: auto;
+}
+
+.lib-sort {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  height: 44px;
+  min-width: 72px;
+  padding: 0 12px 8px 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--well);
+  color: rgba(23, 23, 22, 0.55);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow:
+    1px 1px 0 #b5b4ae,
+    2px 2px 0 #b5b4ae;
+  transform: translate(0, 0);
+  transition:
+    transform 0.12s cubic-bezier(0.2, 0.9, 0.3, 1),
+    box-shadow 0.12s cubic-bezier(0.2, 0.9, 0.3, 1),
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.lib-sort::before {
+  content: "";
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 4px;
+  height: 4px;
+  background: rgba(23, 23, 22, 0.24);
+  transition: background 0.1s ease;
+}
+
+.lib-sort:hover:not(.active) {
+  background: #e2e1dc;
+  color: var(--ink);
+}
+
+.lib-sort:hover:not(.active)::before {
+  background: var(--accent);
+}
+
+/* Momentary press travel */
+.lib-sort:active:not(.active) {
+  transform: translate(2px, 2px);
+  box-shadow: none;
+  background: #d5d4cf;
+  transition-duration: 0.04s;
+}
+
+/* Latched-down cassette key */
+.lib-sort.active {
+  color: var(--ink);
+  background: #d5d4cf;
+  transform: translate(2px, 2px);
+  box-shadow: none;
+}
+
+.lib-sort.active::before {
+  background: var(--accent);
+}
+
+.lib-actions {
+  display: flex;
+  align-items: center;
+  justify-self: end;
+  gap: 8px;
+  pointer-events: auto;
+}
+
+.lib-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+}

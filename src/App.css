@@ -14,10 +14,33 @@ html, body, #root { margin: 0; height: 100%; overflow: hidden; background: var(-
 }
 button, input { font: inherit; color: inherit; }
 
-.pane { position: absolute; inset: 0; background: var(--plate); transition: transform 0.8s cubic-bezier(0.7, 0, 0.2, 1); }
-.listen.away { transform: translateY(-100%); }
-.library { transform: translateY(100%); }
-.library.in { transform: none; }
+.pane {
+  position: absolute;
+  inset: 0;
+  background: var(--plate);
+  transition: opacity 0.45s cubic-bezier(0.4, 0, 0.2, 1);
+  will-change: opacity;
+}
+
+.listen {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.listen.away {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.library {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.library.in {
+  opacity: 1;
+  pointer-events: auto;
+}
 
 
 .lines {

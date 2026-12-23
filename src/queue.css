@@ -12,7 +12,7 @@
   transition: transform 0.45s cubic-bezier(0.2, 0.9, 0.3, 1);
   display: flex;
   flex-direction: column;
-  z-index: 3;
+  z-index: 30;
 }
 .tray.open { transform: none; }
 

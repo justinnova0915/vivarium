@@ -1,0 +1,2 @@
+remove medium tick marks around player
+make progress indicator (orange) persist between tracks

@@ -90,7 +90,56 @@ type WorldProps = {
   artist: string;
   title: string;
   onSeated: () => void;
+  away?: boolean;
 };
+
+function CameraRig({ away = false }: { away?: boolean }) {
+  const { camera, size } = useThree();
+  const prog = useRef(away ? 1 : 0);
+  const orthoMat = useMemo(() => new THREE.Matrix4(), []);
+  const perspMat = useMemo(() => new THREE.Matrix4(), []);
+
+  useFrame((_, dtRaw) => {
+    const dt = Math.min(dtRaw, 0.05);
+    const target = away ? 1 : 0;
+    const speed = away ? 4.2 : 5.0;
+    prog.current += (target - prog.current) * Math.min(1, dt * speed);
+
+    if (Math.abs(target - prog.current) < 0.0005) prog.current = target;
+    const k = easeInOutCubic(Math.min(1, Math.max(0, prog.current)));
+
+    const w = size.width;
+    const h = size.height;
+    const near = 0.1;
+    const far = 4000;
+    orthoMat.makeOrthographic(-w / 2, w / 2, h / 2, -h / 2, near, far);
+
+    const fov = 28;
+    const aspect = w / Math.max(1, h);
+    const top = near * Math.tan(THREE.MathUtils.degToRad(fov / 2));
+    const bottom = -top;
+    const left = bottom * aspect;
+    const right = top * aspect;
+    perspMat.makePerspective(left, right, top, bottom, near, far);
+
+    const baseZ = (h / 2) / Math.tan(THREE.MathUtils.degToRad(fov / 2));
+    const z = THREE.MathUtils.lerp(500, baseZ * 1.45, k);
+    const y = -k * baseZ * 0.36;
+
+    camera.position.set(0, y, z);
+    camera.lookAt(0, k * 40, 0);
+
+    const oe = orthoMat.elements;
+    const pe = perspMat.elements;
+    const ce = camera.projectionMatrix.elements;
+    for (let i = 0; i < 16; i++) {
+      ce[i] = oe[i] + (pe[i] - oe[i]) * k;
+    }
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  });
+
+  return null;
+}
 
 function Faceplate({ R }: { R: number }) {
   const { size } = useThree();
@@ -324,24 +373,25 @@ function World(p: WorldProps) {
         shadow-camera-near={1}
         shadow-camera-far={1500}
       />
+      <CameraRig away={p.away} />
       <Faceplate R={R} />
       <Deck R={R} {...p} />
     </>
   );
 }
 
-export default function Scene({ active, ...p }: WorldProps & { active: boolean }) {
+export default function Scene({ active, away = false, ...p }: WorldProps & { active: boolean }) {
   return (
     <Canvas
       flat
       orthographic
       shadows
       dpr={[1, 2]}
-      frameloop={active ? "always" : "demand"}
-      camera={{ position: [0, 0, 500], zoom: 1, near: 0.1, far: 1000 }}
+      frameloop={active || away ? "always" : "demand"}
+      camera={{ position: [0, 0, 500], zoom: 1, near: 0.1, far: 4000 }}
       style={{ position: "absolute", inset: 0 }}
     >
-      <World {...p} />
+      <World {...p} away={away} />
     </Canvas>
   );
 }
