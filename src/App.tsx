@@ -32,10 +32,26 @@ type InspectedTarget =
   | { source: "library"; albumName: string; origin?: InspectOrigin }
   | { source: "queue"; id: string; origin?: InspectOrigin };
 
+type ViewPhase =
+  | "listen"
+  | "exit-listen"
+  | "blank-to-library"
+  | "enter-library"
+  | "library"
+  | "exit-library"
+  | "enter-listen"
+  | "settle-listen";
+
 const AUDIO = /\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i;
 const SECS_PER_REV = 6;
 const FADE_MS = 100;
 const LAND_FALLBACK_MS = 650;
+const EXIT_LISTEN_MS = 850;
+const BLANK_MS = 120;
+const ENTER_LIBRARY_MS = 1100;
+const EXIT_LIBRARY_MS = 600; // matches .library.out transform duration in App.css
+const ENTER_LISTEN_MS = 850; // turntable settles into center first
+const SETTLE_LISTEN_MS = 700; // HUD modules lock in sequentially after settling
 const releaseId = (a: AlbumGroup) => `rel:${a.name}:${a.tracks[0]?.key ?? ""}`;
 
 export default function App() {
@@ -46,6 +62,7 @@ export default function App() {
   const [nonce, setNonce] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [view, setView] = useState<"listen" | "library">("listen");
+  const [phase, setPhase] = useState<ViewPhase>("listen");
   const [tray, setTray] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>("off");
   const [q, setQ] = useState("");
@@ -68,6 +85,7 @@ export default function App() {
   const audio = useMemo(() => new Audio(), []);
   const graph = useRef<AudioGraph | null>(null);
   const spin = useRef<Spin>({ angle: 0, speed: 0, scrubbing: false });
+  const hudRef = useRef<HTMLDivElement>(null);
   const wantPlay = useRef(false);
   const seated = useRef(() => {});
   const fileIn = useRef<HTMLInputElement>(null);
@@ -93,6 +111,7 @@ export default function App() {
   const extractSeqRef = useRef(0);
   const landFallbackTimer = useRef(0);
   const fadeRemoveTimer = useRef(0);
+  const phaseTimer = useRef(0);
   const finishFadeRef = useRef(() => {});
 
   const curItem = queue[idx];
@@ -108,6 +127,45 @@ export default function App() {
   const R = platterRadius(win.w, win.h);
   const scale = Math.max(0.9, Math.min(1.7, Math.min(win.w, win.h) / 820));
   const bgPaused = inspectPhase === "idle";
+
+  const goToView = useCallback((target: "listen" | "library") => {
+    clearTimeout(phaseTimer.current);
+    if (prefersReducedMotion()) {
+      setView(target);
+      setPhase(target);
+      return;
+    }
+    if (target === "library" && viewRef.current === "listen") {
+      setPhase("exit-listen");
+      phaseTimer.current = window.setTimeout(() => {
+        setPhase("blank-to-library");
+        setView("library"); // swap happens on the blank screen
+        phaseTimer.current = window.setTimeout(() => {
+          setPhase("enter-library");
+          phaseTimer.current = window.setTimeout(() => {
+            setPhase("library");
+          }, ENTER_LIBRARY_MS);
+        }, BLANK_MS);
+      }, EXIT_LISTEN_MS);
+    } else if (target === "listen" && viewRef.current === "library") {
+      // 1. Slide library completely off
+      // 2. Bring turntable back into center with HUD hidden
+      // 3. Sequentially lock HUD modules in around the settled turntable
+      setPhase("exit-library");
+      setView("listen");
+      phaseTimer.current = window.setTimeout(() => {
+        setPhase("enter-listen");
+        phaseTimer.current = window.setTimeout(() => {
+          setPhase("settle-listen");
+          phaseTimer.current = window.setTimeout(() => {
+            setPhase("listen");
+          }, SETTLE_LISTEN_MS);
+        }, ENTER_LISTEN_MS);
+      }, EXIT_LIBRARY_MS);
+    } else {
+      setPhase(target);
+    }
+  }, []);
 
   const info = (t: Track) => {
     const m = metaRef.current[t.key] || {};
@@ -152,6 +210,7 @@ export default function App() {
   useEffect(() => () => {
     clearTimeout(landFallbackTimer.current);
     clearTimeout(fadeRemoveTimer.current);
+    clearTimeout(phaseTimer.current);
   }, []);
 
   useEffect(() => {
@@ -531,7 +590,7 @@ export default function App() {
     setTrackIdx(Math.max(0, Math.min(a.tracks.length - 1, startTrackIdx)));
     setNonce((n) => n + 1);
     setPlaying(true);
-    setView("listen");
+    goToView("listen");
   };
 
   const ingest = (raws: RawTrack[], autoPlay = true) => {
@@ -807,16 +866,16 @@ export default function App() {
 
     if (qIdx === idx && tIdx === safeTrackIdx) {
       play();
-      if (view === "library") setView("listen");
+      if (view === "library") goToView("listen");
     } else if (qIdx === idx) {
       jump(qIdx, tIdx);
-      if (view === "library") setView("listen");
+      if (view === "library") goToView("listen");
     } else if (view === "listen" && tray && !prefersReducedMotion()) {
       handleExtractStart(qIdx, tIdx);
       setExtractReq({ id: it.id, seq: ++extractSeqRef.current });
     } else {
       jump(qIdx, tIdx);
-      if (view === "library") setView("listen");
+      if (view === "library") goToView("listen");
     }
   };
 
@@ -851,7 +910,7 @@ export default function App() {
     else if (e.code === "ArrowRight") e.shiftKey ? next() : (audio.currentTime += 5);
     else if (e.code === "ArrowLeft") e.shiftKey ? prev() : (audio.currentTime -= 5);
     else if (!inspectedRef.current && e.key === "q") setTray((t) => !t);
-    else if (!inspectedRef.current && e.key === "l") setView((v) => (v === "listen" ? "library" : "listen"));
+    else if (!inspectedRef.current && e.key === "l") goToView(viewRef.current === "listen" ? "library" : "listen");
   };
   useEffect(() => {
     const f = (e: KeyboardEvent) => keys.current(e);
@@ -922,13 +981,36 @@ export default function App() {
   const sceneArtist = pendingItem ? (pendingItem.tracks[0] ? info(pendingItem.tracks[0]).artist : "") : ci?.artist ?? "";
   const sceneTitle = pendingItem ? pendingItem.name : shownTitle;
 
+  const hideListen =
+    phase === "blank-to-library" ||
+    phase === "enter-library" ||
+    phase === "library" ||
+    phase === "exit-library";
+  const hideLibrary =
+    phase === "listen" ||
+    phase === "exit-listen" ||
+    phase === "enter-listen" ||
+    phase === "settle-listen";
+
   return (
     <div className="app" style={{ ["--R" as string]: R + "px", ["--s" as string]: scale }}>
       <input ref={fileIn} type="file" multiple hidden onChange={loadViaInput} {...({ webkitdirectory: "" } as object)} />
 
-      <div className={"pane listen" + (view === "library" ? " away" : "") + (tray ? " tray-open" : "")}>
+      <div
+        className={
+          "pane listen" +
+          (phase === "exit-listen" ? " away" : "") +
+          (phase === "enter-listen" ? " hud-hidden" : "") +
+          (phase === "settle-listen" ? " hud-enter" : "") +
+          (tray ? " tray-open" : "")
+        }
+        style={{ display: hideListen ? "none" : undefined }}
+      >
         <Scene
-          active={view === "listen" && !bgPaused}
+          active={!hideListen && !bgPaused}
+          // stays "away" while hidden, so the return always starts from off screen
+          away={!prefersReducedMotion() && (phase === "exit-listen" || hideListen)}
+          hudRef={hudRef}
           spin={spin}
           playing={playing}
           trackKey={sceneTrackKey}
@@ -939,75 +1021,77 @@ export default function App() {
           title={sceneTitle}
           onSeated={() => seated.current()}
         />
-        <div className="lines" />
-        <div className="frame" />
-        <div className="stamp">Vivarium / DD-01 / 33.3 RPM</div>
+        <div className="listen-hud" ref={hudRef}>
+          <div className="lines" />
+          <div className="frame" />
+          <div className="stamp">Vivarium / DD-01 / 33.3 RPM</div>
 
-        <div className="title">
-          <Flap text={curItem ? `${String(safeTrackIdx + 1).padStart(2, "0")}/${String(curItem.tracks.length).padStart(2, "0")}` : "--/--"} />
-          <Flap text={cur ? shownTitle : "no disc"} base={120} min={6} />
-          {cur && shownTitle.length > FLAP_MAX && <p className="full">{shownTitle}</p>}
-          <p className="album">
-            {cur
-              ? [ci!.artist, ci!.feat && `feat. ${ci!.feat}`].filter(Boolean).join("  ") || "Unknown artist"
-              : lib.length
-                ? "Open library to pick a disc"
-                : "Load a folder to begin"}
-          </p>
-          {curItem?.name && <p className="album sub">{curItem.kind === "single" ? `CUT · ${curItem.name}` : curItem.name}</p>}
-          {cur && (
-            <div className="tools">
-              <button className="link" onClick={() => setEdit({ artist: ci!.artist, title: ci!.title, feat: ci!.feat })}>Edit info</button>
-              <button className="link" onClick={retryArt}>Wrong art</button>
-            </div>
-          )}
-          {edit && cur && (
-            <div className="edit">
-              {(["artist", "title", "feat"] as const).map((k) => (
-                <label key={k}>
-                  <span>{k === "feat" ? "Featuring" : k[0].toUpperCase() + k.slice(1)}</span>
-                  <input value={edit[k]} onChange={(e) => setEdit({ ...edit, [k]: e.target.value })} />
-                </label>
-              ))}
+          <div className="title">
+            <Flap text={curItem ? `${String(safeTrackIdx + 1).padStart(2, "0")}/${String(curItem.tracks.length).padStart(2, "0")}` : "--/--"} />
+            <Flap text={cur ? shownTitle : "no disc"} base={120} min={6} />
+            {cur && shownTitle.length > FLAP_MAX && <p className="full">{shownTitle}</p>}
+            <p className="album">
+              {cur
+                ? [ci!.artist, ci!.feat && `feat. ${ci!.feat}`].filter(Boolean).join("  ") || "Unknown artist"
+                : lib.length
+                  ? "Open library to pick a disc"
+                  : "Load a folder to begin"}
+            </p>
+            {curItem?.name && <p className="album sub">{curItem.kind === "single" ? `CUT · ${curItem.name}` : curItem.name}</p>}
+            {cur && (
               <div className="tools">
-                <button className="btn" onClick={() => { saveMeta(cur.key, edit); setEdit(null); }}>Save</button>
-                <button className="btn" onClick={() => setEdit(null)}>Cancel</button>
+                <button className="link" onClick={() => setEdit({ artist: ci!.artist, title: ci!.title, feat: ci!.feat })}>Edit info</button>
+                <button className="link" onClick={retryArt}>Wrong art</button>
               </div>
-            </div>
-          )}
-        </div>
+            )}
+            {edit && cur && (
+              <div className="edit">
+                {(["artist", "title", "feat"] as const).map((k) => (
+                  <label key={k}>
+                    <span>{k === "feat" ? "Featuring" : k[0].toUpperCase() + k.slice(1)}</span>
+                    <input value={edit[k]} onChange={(e) => setEdit({ ...edit, [k]: e.target.value })} />
+                  </label>
+                ))}
+                <div className="tools">
+                  <button className="btn" onClick={() => { saveMeta(cur.key, edit); setEdit(null); }}>Save</button>
+                  <button className="btn" onClick={() => setEdit(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+          </div>
 
-        <nav className="nav">
-          <Button onClick={loadFolder}>Load folder</Button>
-          <Button activeDot={tray} onClick={() => setTray((t) => !t)}>Queue</Button>
-          <Button onClick={() => setView("library")}>Library</Button>
-        </nav>
+          <nav className="nav">
+            <Button onClick={loadFolder}>Load folder</Button>
+            <Button activeDot={tray} onClick={() => setTray((t) => !t)}>Queue</Button>
+            <Button onClick={() => goToView("library")}>Library</Button>
+          </nav>
 
-        <Instruments
-          audio={audio}
-          graph={graph}
-          spin={spin}
-          bandFracs={bandFracs}
-          trackStartFrac={trackStartFrac}
-          trackSpanFrac={trackSpanFrac}
-          releaseTotalDur={releaseTotalDur}
-          onSeekReleaseFrac={handleSeekReleaseFrac}
-          R={R} w={win.w} h={win.h} s={scale}
-        />
+          <Instruments
+            audio={audio}
+            graph={graph}
+            spin={spin}
+            bandFracs={bandFracs}
+            trackStartFrac={trackStartFrac}
+            trackSpanFrac={trackSpanFrac}
+            releaseTotalDur={releaseTotalDur}
+            onSeekReleaseFrac={handleSeekReleaseFrac}
+            R={R} w={win.w} h={win.h} s={scale}
+          />
 
-        <div
-          className="scrub"
-          style={{ width: R * 1.8, height: R * 1.8, cursor: cur ? "grab" : "default" }}
-          onPointerDown={recDown}
-          onPointerMove={recMove}
-          onPointerUp={recUp}
-        />
-        {note && <div className="note" style={{ zIndex: 50 }}>{note}</div>}
+          <div
+            className="scrub"
+            style={{ width: R * 1.8, height: R * 1.8, cursor: cur ? "grab" : "default" }}
+            onPointerDown={recDown}
+            onPointerMove={recMove}
+            onPointerUp={recUp}
+          />
+          {note && <div className="note" style={{ zIndex: 50 }}>{note}</div>}
 
-        <div className="transport">
-          <Button onClick={prev}>Prev</Button>
-          <Button variant="go" onClick={toggle}>{playing ? "Pause" : "Play"}</Button>
-          <Button onClick={next}>Next</Button>
+          <div className="transport">
+            <Button onClick={prev}>Prev</Button>
+            <Button variant="go" onClick={toggle}>{playing ? "Pause" : "Play"}</Button>
+            <Button onClick={next}>Next</Button>
+          </div>
         </div>
       </div>
 
@@ -1021,11 +1105,19 @@ export default function App() {
         />
       )}
 
-      {view === "library" && (
+      <div
+        className={
+          "pane library" +
+          (phase === "enter-library" || phase === "library" ? " in" : "") +
+          (phase === "exit-library" ? " out" : "")
+        }
+        style={{ display: hideLibrary ? "none" : undefined }}
+      >
         <NewLibrary
           releases={libraryReleases}
           queueCount={queue.length}
           queueOpen={tray}
+          inView={phase === "enter-library" || phase === "library" || phase === "exit-library"}
           inspectedKey={inspected?.source === "library" ? inspected.albumName : null}
           hideInspected={sourceHidden}
           originGetterRef={albumOriginGetterRef}
@@ -1034,13 +1126,13 @@ export default function App() {
             const full = albums.find((a) => a.name === rel.key);
             if (full) addAlbum(full);
           }}
-          onClose={() => setView("listen")}
+          onClose={() => goToView("listen")}
           onInspect={(rel, origin) => {
             const full = albums.find((a) => a.name === rel.key);
             if (full) openInspectAlbum(full, origin);
           }}
         />
-      )}
+      </div>
 
       <QueueBin
         open={tray}

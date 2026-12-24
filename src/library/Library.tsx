@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import type { InspectOrigin } from "../Inspect";
 import { CrateSleeveMesh, NO_RAYCAST } from "../jacket3d";
-import { drawCroppedArt, easeInOutCubic, registerImage } from "../media";
+import { drawCroppedArt, easeInOutCubic, easeOutCubic, registerImage } from "../media";
 import { LibraryBar } from "./LibraryBar";
 import { computeGridLayout, SLEEVE_SIZE, SLEEVE_GAP } from "./layout";
 import type { LibraryRelease, SleeveSlot, SortKey } from "./types";
@@ -21,6 +21,12 @@ const FLOOR_Z = -(THICK / 2) - 0.05;
 const GRID_TILES = 16;
 const CAM_FOV = 28;
 const CAM_SWAY = 0.25;
+
+// Staggered entrance timings (seconds)
+const SLEEVE_STAGGER = 0.055;
+const SLEEVE_FLY_DUR = 0.55;
+const GRID_FADE_START = 0.42;
+const GRID_FADE_DUR = 0.42;
 
 type SleeveMotion = {
   x: number;
@@ -56,6 +62,11 @@ function makeGrooveTex() {
     g.arc(256, 256, r, 0, Math.PI * 2);
     g.stroke();
   }
+  g.strokeStyle = "rgba(255,255,255,0.1)";
+  g.lineWidth = 2;
+  g.beginPath();
+  g.arc(256, 256, 253, 0, Math.PI * 2);
+  g.stroke();
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = 4;
@@ -261,7 +272,7 @@ function ExpanseSleeve({
         discR={DISC_R}
         discT={DISC_THICK}
         discBaseX={DISC_BASE_X}
-        edgeColor={hovered ? "#171716" : "#b5b4ae"}
+        edgeColor={hovered ? "#171716" : "#bcbab4"}
         backColor="#ecebe6"
         innerColor="#2f2f2c"
         coverTex={coverTex}
@@ -302,12 +313,16 @@ function ExpanseScene({
   onInspect: (slot: SleeveSlot, origin?: InspectOrigin) => void;
   originGetterRef?: React.MutableRefObject<((key: string) => InspectOrigin | null) | null>;
 }) {
-  const { size, camera, gl } = useThree();
+  const { size, camera, gl, scene } = useThree();
   const groupRefs = useRef(new Map<string, THREE.Group | null>());
   const discRefs = useRef(new Map<string, THREE.Mesh | null>());
   const motionMap = useRef(new Map<string, SleeveMotion>());
+  const gridMatRef = useRef<THREE.MeshBasicMaterial | null>(null);
+  // Sleeves coming back from Inspect, still rising off the floor.
+  const landingRef = useRef(new Set<string>());
   const tiltRef = useRef<{ key: string | null; nx: number; ny: number }>({ key: null, nx: 0, ny: 0 });
-  const viewProg = useRef(inView ? 1 : 0);
+  const enterClock = useRef(0);
+  const prevInView = useRef(false);
   const dragRef = useRef<DragState>({
     key: null,
     release: null,
@@ -323,6 +338,13 @@ function ExpanseScene({
   const gridTex = useMemo(makeGridTex, []);
   const tmpC = useMemo(() => new THREE.Vector3(), []);
   const tmpE = useMemo(() => new THREE.Vector3(), []);
+
+  useEffect(() => {
+    const light = lightRef.current;
+    if (!light) return;
+    scene.add(light.target);
+    return () => { scene.remove(light.target); };
+  }, [scene]);
 
   useEffect(() => () => {
     grooveTex.dispose();
@@ -420,6 +442,13 @@ function ExpanseScene({
         y,
         size: Math.max(40, Math.abs(edgeX - x) * 2),
         rotX: 0,
+        light: lightRef.current
+          ? {
+              x: lightRef.current.position.x - lightRef.current.target.position.x,
+              y: lightRef.current.position.y - lightRef.current.target.position.y,
+              ambient: 1.45,
+            }
+          : undefined,
         vpX: rect.left + rect.width / 2,
         vpY: rect.top + rect.height / 2,
       };
@@ -438,37 +467,53 @@ function ExpanseScene({
     const k = Math.min(1, dt * 11);
     const { nx: mx, ny: my } = mouseRef.current;
 
-    const targetView = inView ? 1 : 0;
-    const viewSpeed = inView ? 4.2 : 5.0;
-    viewProg.current += (targetView - viewProg.current) * Math.min(1, dt * viewSpeed);
-    if (Math.abs(targetView - viewProg.current) < 0.0005) viewProg.current = targetView;
-    const sweepOut = 1 - easeInOutCubic(Math.min(1, Math.max(0, viewProg.current)));
+    if (inView && !prevInView.current) {
+      enterClock.current = 0;
+    }
+    prevInView.current = inView;
+
+    if (inView) {
+      enterClock.current = Math.min(enterClock.current + dt, 10);
+    } else {
+      enterClock.current = 0;
+    }
+
+    const tEnter = enterClock.current;
+
+    // Fade in the grid lines after sleeves start flying in
+    if (gridMatRef.current) {
+      const gProg = Math.min(1, Math.max(0, (tEnter - GRID_FADE_START) / GRID_FADE_DUR));
+      gridMatRef.current.opacity = inView ? easeInOutCubic(gProg) * 0.95 : 0;
+    }
 
     const targetCamX = mx * 38 * CAM_SWAY;
-    const targetCamY = -scrollRef.current - my * 28 * CAM_SWAY - sweepOut * camZ * 0.32;
-    const targetCamZ = camZ + sweepOut * camZ * 0.45;
+    const targetCamY = -scrollRef.current - my * 28 * CAM_SWAY;
+    const targetCamZ = camZ;
     camera.position.x += (targetCamX - camera.position.x) * Math.min(1, dt * 7);
     camera.position.y += (targetCamY - camera.position.y) * Math.min(1, dt * 9);
     camera.position.z += (targetCamZ - camera.position.z) * Math.min(1, dt * 12);
     camera.lookAt(
       mx * 10 * CAM_SWAY,
-      -scrollRef.current - my * 8 * CAM_SWAY + sweepOut * 40,
+      -scrollRef.current - my * 8 * CAM_SWAY,
       0
     );
 
     if (lightRef.current) {
       const lx = -240 - mx * 160;
-      const ly = 320 - my * 140;
+      const ly = -scrollRef.current + 120 - my * 140;
       lightRef.current.position.x += (lx - lightRef.current.position.x) * Math.min(1, dt * 8);
       lightRef.current.position.y += (ly - lightRef.current.position.y) * Math.min(1, dt * 8);
+      lightRef.current.target.position.set(0, -scrollRef.current, 0);
+      lightRef.current.target.updateMatrixWorld();
     }
 
-    for (const slot of slots) {
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
       const { release, matched } = slot;
       const target = toWorld(slot);
       let m = motionMap.current.get(release.key);
       if (!m) {
-        m = { x: target.x, y: target.y, z: matched ? 8 : -40, rotX: 0.03, rotY: 0, scale: matched ? 1 : 0.01, peek: 0 };
+        m = { x: target.x, y: target.y - 260, z: 180, rotX: 0.45, rotY: 0, scale: 0.001, peek: 0 };
         motionMap.current.set(release.key, m);
       }
 
@@ -476,9 +521,16 @@ function ExpanseScene({
       const targetX = isDragging ? dragRef.current.worldX : target.x;
       const targetY = isDragging ? dragRef.current.worldY : target.y;
 
+      // Per-sleeve staggered fly-in progress
+      const delay = Math.min(i, 12) * SLEEVE_STAGGER;
+      const flyP = inView ? Math.min(1, Math.max(0, (tEnter - delay) / SLEEVE_FLY_DUR)) : 0;
+      const flyK = easeOutCubic(flyP);
+
       const isHov = hoveredKey === release.key && matched && !isDragging;
-      const goalZ = isDragging ? 48 : matched ? (isHov ? 32 : 10) : -60;
-      const goalScale = isDragging ? 1.06 : matched ? (isHov ? 1.04 : 1) : 0.001;
+      const baseZ = matched ? (isHov ? 32 : 10) : -60;
+      const goalZ = isDragging ? 48 : baseZ + (1 - flyK) * 180;
+      const goalY = isDragging ? targetY : targetY - (1 - flyK) * 180;
+      const goalScale = isDragging ? 1.06 : matched ? (isHov ? 1.04 : 1) * (0.2 + 0.8 * flyK) : 0.001;
       const goalPeek = isHov || isDragging ? DISC_PEEK : 0;
 
       const tActive = isHov && tiltRef.current.key === release.key;
@@ -486,7 +538,7 @@ function ExpanseScene({
         ? 0.08
         : tActive
           ? -tiltRef.current.ny * 0.14
-          : 0.03 + my * 0.055;
+          : 0.03 + my * 0.055 + (1 - flyK) * 0.35;
       const goalRotY = isDragging
         ? -0.06
         : tActive
@@ -495,8 +547,17 @@ function ExpanseScene({
 
       const moveK = isDragging ? Math.min(1, dt * 22) : k;
       m.x += (targetX - m.x) * moveK;
-      m.y += (targetY - m.y) * moveK;
-      m.z += (goalZ - m.z) * k;
+      m.y += (goalY - m.y) * moveK;
+      // A returning sleeve starts flat, so its shadow grows in instead of popping.
+      const isAway = hideInspected && inspectedKey === release.key;
+      if (isAway) {
+        landingRef.current.add(release.key);
+        m.z = 0;
+      } else {
+        const landing = landingRef.current.has(release.key);
+        m.z += (goalZ - m.z) * (landing ? Math.min(1, dt * 6) : k);
+        if (landing && Math.abs(goalZ - m.z) < 0.25) landingRef.current.delete(release.key);
+      }
       m.rotX += (goalRotX - m.rotX) * Math.min(1, dt * 10);
       m.rotY += (goalRotY - m.rotY) * Math.min(1, dt * 10);
       m.scale += (goalScale - m.scale) * Math.min(1, dt * 12);
@@ -504,7 +565,7 @@ function ExpanseScene({
 
       const grp = groupRefs.current.get(release.key);
       if (grp) {
-        grp.visible = !(hideInspected && inspectedKey === release.key) && m.scale > 0.02;
+        grp.visible = !(hideInspected && inspectedKey === release.key) && m.scale > 0.02 && flyP > 0;
         grp.position.set(m.x, m.y, m.z);
         grp.rotation.set(m.rotX, m.rotY, 0);
         grp.scale.setScalar(m.scale);
@@ -518,10 +579,10 @@ function ExpanseScene({
   return (
     <>
       <color attach="background" args={["#e8e7e3"]} />
-      <ambientLight intensity={1.28} />
+      <ambientLight intensity={1.45} />
       <directionalLight
         ref={lightRef}
-        position={[-240, 320, 480]}
+        position={[-240, 120, 680]}
         intensity={2.15}
         castShadow
         shadow-mapSize={[1024, 1024]}
@@ -533,7 +594,9 @@ function ExpanseScene({
         shadow-camera-near={100}
         shadow-camera-far={1600}
         shadow-bias={-0.0004}
+        shadow-normalBias={1}
       />
+      <directionalLight position={[260, -120, 260]} intensity={0.42} />
 
       <mesh position={[0, 0, FLOOR_Z - 1]} raycast={NO_RAYCAST}>
         <planeGeometry args={[10000, 10000]} />
@@ -541,7 +604,7 @@ function ExpanseScene({
       </mesh>
       <mesh position={[gridOrigin.x, gridOrigin.y, FLOOR_Z - 0.5]} raycast={NO_RAYCAST}>
         <planeGeometry args={[step * GRID_TILES, step * GRID_TILES]} />
-        <meshBasicMaterial map={gridTex} transparent opacity={0.95} depthWrite={false} />
+        <meshBasicMaterial ref={gridMatRef} map={gridTex} transparent opacity={0} depthWrite={false} />
       </mesh>
       <mesh position={[0, 0, FLOOR_Z]} receiveShadow raycast={NO_RAYCAST}>
         <planeGeometry args={[10000, 10000]} />
@@ -557,7 +620,7 @@ function ExpanseScene({
             release={slot.release}
             x={w.x}
             y={w.y}
-            visible={slot.matched}
+            visible={slot.matched && inView}
           />
         );
       })}

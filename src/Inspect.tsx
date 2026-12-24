@@ -39,6 +39,8 @@ export type OccluderBox = {
 };
 
 export type InspectOrigin = {
+  /** Source scene's lighting, so the handoff can fade instead of snapping. */
+  light?: { x: number; y: number; ambient: number };
   x: number;
   y: number;
   size: number;
@@ -108,6 +110,8 @@ const EXIT_MS = 320;
 const REST_Y = 20;
 const MAX_SCRIM_ALPHA = 0.94;
 const MAX_SHADOW_ALPHA = 0.14;
+/** Crossfade from the landed sleeve to the real one underneath. */
+const LAND_FADE_MS = 320;
 const IMG_WAIT_FALLBACK_MS = 70;
 
 const TEX = 1024;
@@ -550,12 +554,27 @@ function applyChrome(chrome: ChromeRefs, scrimA: number, uiA: number, dockOffset
   }
 }
 
-function syncLight(light: THREE.DirectionalLight | null, x: number, y: number, z: number, queueBlend = 0) {
+function syncLight(
+  light: THREE.DirectionalLight | null,
+  ambient: THREE.AmbientLight | null,
+  x: number, y: number, z: number,
+  queueBlend = 0,
+  source?: InspectOrigin["light"],
+  sourceMix = 0
+) {
   if (!light) return;
   const b = Math.max(0, Math.min(1, queueBlend));
-  light.position.set(x - 55 - 205 * b, y + 75 + 25 * b, z + 680);
+  const m = source ? Math.max(0, Math.min(1, sourceMix)) : 0;
+  let dx = -55 - 205 * b;
+  let dy = 75 + 25 * b;
+  if (source) {
+    dx += (source.x - dx) * m;
+    dy += (source.y - dy) * m;
+  }
+  light.position.set(x + dx, y + dy, z + 680);
   light.target.position.set(x, y, z);
   light.target.updateMatrixWorld();
+  if (ambient) ambient.intensity = 1.32 + ((source?.ambient ?? 1.32) - 1.32) * m;
 }
 
 function InspectScene(p: {
@@ -582,7 +601,7 @@ function InspectScene(p: {
   onExitComplete: () => void;
 }) {
   const { item, phase, openSeq, chrome, controlRef, scrollRef, scrollTick } = p;
-  const { camera, size, scene, invalidate } = useThree();
+  const { camera, size, scene, gl, invalidate } = useThree();
   const rootRef = useRef<THREE.Group>(null);
   const jacketRef = useRef<THREE.Group>(null);
   const discGroupRef = useRef<THREE.Group>(null);
@@ -590,6 +609,7 @@ function InspectScene(p: {
   const occluderGroupRef = useRef<THREE.Group>(null);
   const occluderMeshRefs = useRef<(THREE.Mesh | null)[]>([]);
   const lightRef = useRef<THREE.DirectionalLight | null>(null);
+  const ambientRef = useRef<THREE.AmbientLight>(null);
   const shadowPlaneRef = useRef<THREE.Mesh>(null);
   const shadowMatRef = useRef<THREE.ShadowMaterial>(null);
   const camCacheRef = useRef<CameraRigCache>({
@@ -808,6 +828,7 @@ function InspectScene(p: {
     const startOrigin = pRef.current.getOrigin?.() ?? pRef.current.origin;
     const start = originToPose(startOrigin, size.width, size.height, worldPerPx, camDistPx);
 
+    gl.domElement.style.opacity = "1";
     const fl = flightRef.current;
     fl.exitFired = false;
     fl.startMs = 0;
@@ -859,7 +880,7 @@ function InspectScene(p: {
     if (discGroupRef.current) discGroupRef.current.position.set(a.slide, 0, 0);
     if (discSpinRef.current) discSpinRef.current.rotation.z = 0;
     if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
-    syncLight(lightRef.current, a.posX, a.posY, a.posZ, reduced ? 0 : Math.min(1, a.rotX / 1.0));
+    syncLight(lightRef.current, ambientRef.current, a.posX, a.posY, a.posZ, reduced ? 0 : Math.min(1, a.rotX / 1.0), startOrigin?.light, reduced ? 0 : 1);
     if (shadowMatRef.current) shadowMatRef.current.opacity = reduced ? MAX_SHADOW_ALPHA : 0;
 
     if (reduced) {
@@ -1078,6 +1099,8 @@ function InspectScene(p: {
     const a = animRef.current;
     const fl = flightRef.current;
     let lightBlend = 0;
+    let sourceLight: InspectOrigin["light"];
+    let sourceMix = 0;
 
     if (fl.mode === "waiting") {
       if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
@@ -1103,13 +1126,21 @@ function InspectScene(p: {
         }
         if (jacketRef.current) jacketRef.current.rotation.set(a.rotX, a.rotY, 0);
         if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
-        syncLight(lightRef.current, a.posX, a.posY, a.posZ, target.rotX > 0.15 ? 1 : 0);
+        syncLight(lightRef.current, ambientRef.current, a.posX, a.posY, a.posZ, target.rotX > 0.15 ? 1 : 0, liveOrigin.light, 1);
       }
 
       fl.finishFrames += 1;
       if (fl.finishFrames === 1) {
         setSourceHidden(false);
-      } else if (fl.finishFrames >= 3) {
+        fl.startMs = 0;
+        return;
+      }
+      // Give the source a couple of frames to draw before fading over it.
+      if (fl.finishFrames < 3) return;
+      if (fl.startMs === 0) fl.startMs = now;
+      const fade = Math.min(1, (now - fl.startMs) / LAND_FADE_MS);
+      gl.domElement.style.opacity = String(1 - easeInOutCubic(fade));
+      if (fade >= 1) {
         fl.mode = "idle";
         fl.exitFired = true;
         applyCameraRig(cam, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
@@ -1169,6 +1200,9 @@ function InspectScene(p: {
       a.rotY = 0;
       a.slide = DISC_TUCKED + (DISC_REST - DISC_TUCKED) * discE;
       lightBlend = f.rotX > 0.15 ? 1 - e : 0;
+      sourceLight = liveOrigin?.light;
+      // Uses t, not e: easeOutQuart would finish most of the fade almost at once.
+      sourceMix = 1 - easeInOutCubic(t);
 
       const scrimA = easeOutCubic(Math.min(1, t / 0.7));
       const shadowA = easeOutCubic(Math.min(1, t / 0.28));
@@ -1231,6 +1265,8 @@ function InspectScene(p: {
       a.rotY = f.rotY + (to.rotY - f.rotY) * e;
       a.slide = f.slide + (DISC_TUCKED - f.slide) * tuckE;
       lightBlend = to.rotX > 0.15 ? e : 0;
+      sourceLight = (liveOrigin ?? pRef.current.origin)?.light;
+      sourceMix = e;
 
       const scrimA = 1 - easeOutCubic(Math.min(1, t / 0.85));
       const shadowA = 1 - Math.pow(t, 2.2);
@@ -1286,7 +1322,7 @@ function InspectScene(p: {
     if (discGroupRef.current) discGroupRef.current.position.set(a.slide, 0, 0);
     if (discSpinRef.current) discSpinRef.current.rotation.z = -a.discAngle;
     if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
-    syncLight(lightRef.current, a.posX, a.posY, a.posZ, lightBlend);
+    syncLight(lightRef.current, ambientRef.current, a.posX, a.posY, a.posZ, lightBlend, sourceLight, sourceMix);
 
     const backNow = Math.cos(a.rotY) < 0;
     if (backNow !== a.isBack) {
@@ -1353,7 +1389,7 @@ function InspectScene(p: {
 
   return (
     <>
-      <ambientLight intensity={1.32} />
+      <ambientLight ref={ambientRef} intensity={1.32} />
       <directionalLight
         ref={lightRef}
         position={[-55, 75, 680]}

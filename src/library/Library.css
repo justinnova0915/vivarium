@@ -1,5 +1,10 @@
+.pane.library:not(.in),
+.pane.library:not(.in) * {
+  pointer-events: none !important;
+}
+
 .lib-shell {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 20;
   display: flex;

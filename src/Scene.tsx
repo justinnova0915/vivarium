@@ -91,51 +91,62 @@ type WorldProps = {
   title: string;
   onSeated: () => void;
   away?: boolean;
+  hudRef?: React.RefObject<HTMLDivElement | null>;
 };
 
-function CameraRig({ away = false }: { away?: boolean }) {
+const EXIT_DUR = 0.85; // matches EXIT_LISTEN_MS in App.tsx
+
+function CameraRig({ away = false, hudRef }: { away?: boolean; hudRef?: React.RefObject<HTMLDivElement | null> }) {
   const { camera, size } = useThree();
-  const prog = useRef(away ? 1 : 0);
-  const orthoMat = useMemo(() => new THREE.Matrix4(), []);
-  const perspMat = useMemo(() => new THREE.Matrix4(), []);
+  const prog = useRef(0);
 
   useFrame((_, dtRaw) => {
     const dt = Math.min(dtRaw, 0.05);
     const target = away ? 1 : 0;
-    const speed = away ? 4.2 : 5.0;
-    prog.current += (target - prog.current) * Math.min(1, dt * speed);
+    const speed = 1 / EXIT_DUR;
 
-    if (Math.abs(target - prog.current) < 0.0005) prog.current = target;
-    const k = easeInOutCubic(Math.min(1, Math.max(0, prog.current)));
-
-    const w = size.width;
-    const h = size.height;
-    const near = 0.1;
-    const far = 4000;
-    orthoMat.makeOrthographic(-w / 2, w / 2, h / 2, -h / 2, near, far);
-
-    const fov = 28;
-    const aspect = w / Math.max(1, h);
-    const top = near * Math.tan(THREE.MathUtils.degToRad(fov / 2));
-    const bottom = -top;
-    const left = bottom * aspect;
-    const right = top * aspect;
-    perspMat.makePerspective(left, right, top, bottom, near, far);
-
-    const baseZ = (h / 2) / Math.tan(THREE.MathUtils.degToRad(fov / 2));
-    const z = THREE.MathUtils.lerp(500, baseZ * 1.45, k);
-    const y = -k * baseZ * 0.36;
-
-    camera.position.set(0, y, z);
-    camera.lookAt(0, k * 40, 0);
-
-    const oe = orthoMat.elements;
-    const pe = perspMat.elements;
-    const ce = camera.projectionMatrix.elements;
-    for (let i = 0; i < 16; i++) {
-      ce[i] = oe[i] + (pe[i] - oe[i]) * k;
+    if (prog.current < target) {
+      prog.current = Math.min(target, prog.current + dt * speed);
+    } else if (prog.current > target) {
+      prog.current = Math.max(target, prog.current - dt * speed);
     }
-    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+
+    const p = prog.current;
+    // Timeline inside 0..1:
+    // 0.00 -> 0.62: tilt into perspective and zoom out together
+    // 0.62 -> 1.00: slide off top
+    const tiltK = easeInOutCubic(Math.min(1, p / 0.62));
+    const zoomK = tiltK;
+    const slideK = easeInOutCubic(Math.min(1, Math.max(0, (p - 0.62) / 0.38)));
+
+    const persp = camera as THREE.PerspectiveCamera;
+    const fov = THREE.MathUtils.lerp(1, 28, tiltK);
+    const h = Math.max(1, size.height);
+    const baseZ = (h / 2) / Math.tan(THREE.MathUtils.degToRad(fov / 2));
+    const z = baseZ * (1 + zoomK * 0.16);
+    const slidePx = slideK * h * 1.25;
+    const tiltDeg = tiltK * 14;
+
+    persp.fov = fov;
+    persp.near = Math.max(1, z * 0.1);
+    persp.far = z + 4000;
+    // Orbit around the deck's center so it tilts in place, then slide along the camera's own up axis
+    const tilt = THREE.MathUtils.degToRad(tiltDeg);
+    persp.position.set(0, -Math.sin(tilt) * z, Math.cos(tilt) * z);
+    persp.rotation.set(tilt, 0, 0);
+    persp.translateY((-slidePx * z) / baseZ);
+    persp.updateProjectionMatrix();
+
+    // Sync the 2D HUD overlay to the exact same tilt, zoom-out, and slide-up
+    const el = hudRef?.current;
+    if (el) {
+      const uiPersp = Math.min(40000, baseZ);
+      const uiScale = 1 / (1 + zoomK * 0.16);
+      el.style.transform =
+        p === 0
+          ? ""
+          : `perspective(${uiPersp.toFixed(1)}px) translate3d(0, ${(-slidePx).toFixed(2)}px, 0) scale3d(${uiScale.toFixed(4)}, ${uiScale.toFixed(4)}, ${uiScale.toFixed(4)}) rotateX(${tiltDeg.toFixed(2)}deg)`;
+    }
   });
 
   return null;
@@ -143,9 +154,10 @@ function CameraRig({ away = false }: { away?: boolean }) {
 
 function Faceplate({ R }: { R: number }) {
   const { size } = useThree();
-  const geo = useMemo(() => {
-    const w = size.width;
-    const h = size.height;
+  const face = useMemo(() => {
+    // Much larger than the window, so it stays under the view while the deck tilts and slides
+    const w = size.width * 3;
+    const h = size.height * 3;
     const s = new THREE.Shape();
     s.moveTo(-w / 2, -h / 2);
     s.lineTo(w / 2, -h / 2);
@@ -155,15 +167,25 @@ function Faceplate({ R }: { R: number }) {
     const hole = new THREE.Path();
     hole.absarc(0, 0, R, 0, Math.PI * 2, true);
     s.holes.push(hole);
-    return new THREE.ExtrudeGeometry(s, { depth: DEPTH, bevelEnabled: false, curveSegments: 160 });
+    return new THREE.ShapeGeometry(s, 160);
   }, [size.width, size.height, R]);
 
-  useEffect(() => () => geo.dispose(), [geo]);
+  useEffect(() => () => face.dispose(), [face]);
 
   return (
     <group>
-      <mesh geometry={geo} position={[0, 0, -DEPTH]} castShadow receiveShadow>
-        <meshStandardMaterial color="#e8e7e3" roughness={0.9} />
+      {/* Unlit, so it matches the background exactly */}
+      <mesh geometry={face} castShadow>
+        <meshBasicMaterial color="#e8e7e3" shadowSide={THREE.DoubleSide} />
+      </mesh>
+      {/* Unlit faces can't receive shadows, so this invisible layer draws them */}
+      <mesh geometry={face} position={[0, 0, 0.02]} receiveShadow>
+        <shadowMaterial transparent opacity={0.18} depthWrite={false} />
+      </mesh>
+      {/* Walls of the platter well only: a flat face has no outer edge to show up as a line */}
+      <mesh position={[0, 0, -DEPTH / 2]} rotation={[Math.PI / 2, 0, 0]} receiveShadow>
+        <cylinderGeometry args={[R, R, DEPTH, 160, 1, true]} />
+        <meshStandardMaterial color="#e8e7e3" roughness={0.9} side={THREE.BackSide} />
       </mesh>
       <mesh position={[0, 0, -DEPTH]} receiveShadow>
         <circleGeometry args={[R, 160]} />
@@ -313,9 +335,15 @@ function Deck({
           <cylinderGeometry args={[platR, platR, PLATTER_TOP + DEPTH, 160]} />
           <meshStandardMaterial color="#bdbcb7" roughness={0.9} />
         </mesh>
-        <mesh position={[0, 0, PLATTER_TOP + 0.02]} receiveShadow>
+        <mesh position={[0, 0, PLATTER_TOP + 0.25]} receiveShadow>
           <circleGeometry args={[platR, 160]} />
-          <meshStandardMaterial map={pTex} roughness={0.9} />
+          <meshStandardMaterial
+            map={pTex}
+            roughness={0.9}
+            polygonOffset
+            polygonOffsetFactor={-1}
+            polygonOffsetUnits={-1}
+          />
         </mesh>
       </group>
 
@@ -355,8 +383,10 @@ function World(p: WorldProps) {
   const { size } = useThree();
   const R = platterRadius(size.width, size.height);
   const b = Math.max(size.width, size.height) * 0.8;
+
   return (
     <>
+      <CameraRig away={p.away} hudRef={p.hudRef} />
       <color attach="background" args={["#e8e7e3"]} />
       <ambientLight intensity={1.5} />
       <directionalLight
@@ -373,25 +403,23 @@ function World(p: WorldProps) {
         shadow-camera-near={1}
         shadow-camera-far={1500}
       />
-      <CameraRig away={p.away} />
       <Faceplate R={R} />
       <Deck R={R} {...p} />
     </>
   );
 }
 
-export default function Scene({ active, away = false, ...p }: WorldProps & { active: boolean }) {
+export default function Scene({ active, away = false, hudRef, ...p }: WorldProps & { active: boolean }) {
   return (
     <Canvas
       flat
-      orthographic
       shadows
       dpr={[1, 2]}
-      frameloop={active || away ? "always" : "demand"}
-      camera={{ position: [0, 0, 500], zoom: 1, near: 0.1, far: 4000 }}
+      frameloop={active ? "always" : "demand"}
+      camera={{ fov: 1, position: [0, 0, 40000], near: 1000, far: 60000 }}
       style={{ position: "absolute", inset: 0 }}
     >
-      <World {...p} away={away} />
+      <World {...p} away={away} hudRef={hudRef} />
     </Canvas>
   );
 }
