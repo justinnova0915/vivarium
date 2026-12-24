@@ -80,6 +80,7 @@ export default function App() {
   const [inspected, setInspected] = useState<InspectedTarget | null>(null);
   const [inspectPhase, setInspectPhase] = useState<InspectPhase>("closed");
   const [sourceHidden, setSourceHidden] = useState(false);
+  const [exitHiddenKey, setExitHiddenKey] = useState<string | null>(null);
   const [extractReq, setExtractReq] = useState<ExtractRequest | null>(null);
 
   const audio = useMemo(() => new Audio(), []);
@@ -131,11 +132,17 @@ export default function App() {
   const goToView = useCallback((target: "listen" | "library") => {
     clearTimeout(phaseTimer.current);
     if (prefersReducedMotion()) {
+      if (target === "library") {
+        setSourceHidden(false);
+        setExitHiddenKey(null);
+      }
       setView(target);
       setPhase(target);
       return;
     }
     if (target === "library" && viewRef.current === "listen") {
+      setSourceHidden(false);
+      setExitHiddenKey(null);
       setPhase("exit-listen");
       phaseTimer.current = window.setTimeout(() => {
         setPhase("blank-to-library");
@@ -148,14 +155,12 @@ export default function App() {
         }, BLANK_MS);
       }, EXIT_LISTEN_MS);
     } else if (target === "listen" && viewRef.current === "library") {
-      // 1. Slide library completely off
-      // 2. Bring turntable back into center with HUD hidden
-      // 3. Sequentially lock HUD modules in around the settled turntable
       setPhase("exit-library");
       setView("listen");
       phaseTimer.current = window.setTimeout(() => {
-        setPhase("enter-listen");
+        setPhase("enter-listen"); // turntable settles empty into center
         phaseTimer.current = window.setTimeout(() => {
+          setSceneHoldNull(false); // new disc drops onto the empty platter
           setPhase("settle-listen");
           phaseTimer.current = window.setTimeout(() => {
             setPhase("listen");
@@ -590,6 +595,7 @@ export default function App() {
     setTrackIdx(Math.max(0, Math.min(a.tracks.length - 1, startTrackIdx)));
     setNonce((n) => n + 1);
     setPlaying(true);
+    if (viewRef.current === "library") setSceneHoldNull(true);
     goToView("listen");
   };
 
@@ -612,6 +618,7 @@ export default function App() {
     artsRef.current = {};
     setArts({});
     setSourceHidden(false);
+    setExitHiddenKey(null);
     setInspected(null);
     setInspectPhase("closed");
     setLib(tracks);
@@ -845,7 +852,8 @@ export default function App() {
     if (!inspected) return;
     if (inspected.source === "library") {
       if (!inspectedAlbum) return;
-      setSourceHidden(false);
+      // Keep the sleeve hidden while the library slides away; it resets when returning to library
+      setExitHiddenKey(inspectedAlbum.name);
       setInspected(null);
       setInspectPhase("closed");
       startAlbum(inspectedAlbum, requestedTrackIdx);
@@ -1118,8 +1126,8 @@ export default function App() {
           queueCount={queue.length}
           queueOpen={tray}
           inView={phase === "enter-library" || phase === "library" || phase === "exit-library"}
-          inspectedKey={inspected?.source === "library" ? inspected.albumName : null}
-          hideInspected={sourceHidden}
+          inspectedKey={inspected?.source === "library" ? inspected.albumName : exitHiddenKey}
+          hideInspected={sourceHidden || Boolean(exitHiddenKey)}
           originGetterRef={albumOriginGetterRef}
           onToggleQueue={() => setTray((t) => !t)}
           onDropToQueue={(rel) => {
@@ -1136,6 +1144,7 @@ export default function App() {
 
       <QueueBin
         open={tray}
+        viewPhase={phase}
         paused={bgPaused}
         items={queueSleeves}
         idx={idx}

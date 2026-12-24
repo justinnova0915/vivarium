@@ -254,7 +254,7 @@ function ExpanseSleeve({
       }}
       onPointerOut={() => onHover(null)}
       onPointerDown={(e: ThreeEvent<PointerEvent>) => {
-        if (!slot.matched) return;
+        if (e.button !== 0 || !slot.matched) return;
         e.stopPropagation();
         onDragStart(slot.release, e.clientX, e.clientY);
       }}
@@ -287,6 +287,7 @@ function ExpanseSleeve({
 function ExpanseScene({
   slots,
   scrollRef,
+  targetScrollRef,
   mouseRef,
   hoveredKey,
   inspectedKey,
@@ -300,7 +301,8 @@ function ExpanseScene({
   originGetterRef,
 }: {
   slots: SleeveSlot[];
-  scrollRef: React.MutableRefObject<number>;
+  scrollRef: React.MutableRefObject<{ x: number; y: number }>;
+  targetScrollRef: React.MutableRefObject<{ x: number; y: number }>;
   mouseRef: React.MutableRefObject<{ nx: number; ny: number }>;
   hoveredKey: string | null;
   inspectedKey: string | null;
@@ -318,7 +320,6 @@ function ExpanseScene({
   const discRefs = useRef(new Map<string, THREE.Mesh | null>());
   const motionMap = useRef(new Map<string, SleeveMotion>());
   const gridMatRef = useRef<THREE.MeshBasicMaterial | null>(null);
-  // Sleeves coming back from Inspect, still rising off the floor.
   const landingRef = useRef(new Set<string>());
   const tiltRef = useRef<{ key: string | null; nx: number; ny: number }>({ key: null, nx: 0, ny: 0 });
   const enterClock = useRef(0);
@@ -369,8 +370,8 @@ function ExpanseScene({
       if (dist >= 6) d.dragging = true;
 
       if (d.dragging) {
-        d.worldX = e.clientX - size.width / 2;
-        d.worldY = size.height / 2 - e.clientY - scrollRef.current;
+        d.worldX = e.clientX - size.width / 2 + scrollRef.current.x;
+        d.worldY = size.height / 2 - e.clientY - scrollRef.current.y;
 
         const nearRight = e.clientX >= size.width - 140;
         if (nearRight && !queueOpen && !d.autoOpenedQueue) {
@@ -467,6 +468,11 @@ function ExpanseScene({
     const k = Math.min(1, dt * 11);
     const { nx: mx, ny: my } = mouseRef.current;
 
+    // Smooth damped scroll/pan interpolation
+    const scrollK = 1 - Math.exp(-10 * dt);
+    scrollRef.current.x += (targetScrollRef.current.x - scrollRef.current.x) * scrollK;
+    scrollRef.current.y += (targetScrollRef.current.y - scrollRef.current.y) * scrollK;
+
     if (inView && !prevInView.current) {
       enterClock.current = 0;
     }
@@ -480,30 +486,29 @@ function ExpanseScene({
 
     const tEnter = enterClock.current;
 
-    // Fade in the grid lines after sleeves start flying in
     if (gridMatRef.current) {
       const gProg = Math.min(1, Math.max(0, (tEnter - GRID_FADE_START) / GRID_FADE_DUR));
       gridMatRef.current.opacity = inView ? easeInOutCubic(gProg) * 0.95 : 0;
     }
 
-    const targetCamX = mx * 38 * CAM_SWAY;
-    const targetCamY = -scrollRef.current - my * 28 * CAM_SWAY;
+    const targetCamX = scrollRef.current.x + mx * 38 * CAM_SWAY;
+    const targetCamY = -scrollRef.current.y - my * 28 * CAM_SWAY;
     const targetCamZ = camZ;
-    camera.position.x += (targetCamX - camera.position.x) * Math.min(1, dt * 7);
-    camera.position.y += (targetCamY - camera.position.y) * Math.min(1, dt * 9);
+    camera.position.x += (targetCamX - camera.position.x) * Math.min(1, dt * 12);
+    camera.position.y += (targetCamY - camera.position.y) * Math.min(1, dt * 12);
     camera.position.z += (targetCamZ - camera.position.z) * Math.min(1, dt * 12);
     camera.lookAt(
-      mx * 10 * CAM_SWAY,
-      -scrollRef.current - my * 8 * CAM_SWAY,
+      scrollRef.current.x + mx * 10 * CAM_SWAY,
+      -scrollRef.current.y - my * 8 * CAM_SWAY,
       0
     );
 
     if (lightRef.current) {
-      const lx = -240 - mx * 160;
-      const ly = -scrollRef.current + 120 - my * 140;
-      lightRef.current.position.x += (lx - lightRef.current.position.x) * Math.min(1, dt * 8);
-      lightRef.current.position.y += (ly - lightRef.current.position.y) * Math.min(1, dt * 8);
-      lightRef.current.target.position.set(0, -scrollRef.current, 0);
+      const lx = scrollRef.current.x - 240 - mx * 160;
+      const ly = -scrollRef.current.y + 120 - my * 140;
+      lightRef.current.position.x += (lx - lightRef.current.position.x) * Math.min(1, dt * 10);
+      lightRef.current.position.y += (ly - lightRef.current.position.y) * Math.min(1, dt * 10);
+      lightRef.current.target.position.set(scrollRef.current.x, -scrollRef.current.y, 0);
       lightRef.current.target.updateMatrixWorld();
     }
 
@@ -521,7 +526,6 @@ function ExpanseScene({
       const targetX = isDragging ? dragRef.current.worldX : target.x;
       const targetY = isDragging ? dragRef.current.worldY : target.y;
 
-      // Per-sleeve staggered fly-in progress
       const delay = Math.min(i, 12) * SLEEVE_STAGGER;
       const flyP = inView ? Math.min(1, Math.max(0, (tEnter - delay) / SLEEVE_FLY_DUR)) : 0;
       const flyK = easeOutCubic(flyP);
@@ -548,7 +552,6 @@ function ExpanseScene({
       const moveK = isDragging ? Math.min(1, dt * 22) : k;
       m.x += (targetX - m.x) * moveK;
       m.y += (goalY - m.y) * moveK;
-      // A returning sleeve starts flat, so its shadow grows in instead of popping.
       const isAway = hideInspected && inspectedKey === release.key;
       if (isAway) {
         landingRef.current.add(release.key);
@@ -647,8 +650,8 @@ function ExpanseScene({
               release,
               startX: clientX,
               startY: clientY,
-              worldX: clientX - size.width / 2,
-              worldY: size.height / 2 - clientY - scrollRef.current,
+              worldX: clientX - size.width / 2 + scrollRef.current.x,
+              worldY: size.height / 2 - clientY - scrollRef.current.y,
               dragging: false,
               autoOpenedQueue: false,
             };
@@ -693,25 +696,51 @@ export default function Library({
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SortKey>("artist");
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const [panning, setPanning] = useState(false);
   const [viewport, setViewport] = useState({
     w: typeof window !== "undefined" ? window.innerWidth : 1280,
     h: typeof window !== "undefined" ? window.innerHeight : 720,
   });
 
-  const scrollRef = useRef(0);
+  const scrollRef = useRef({ x: 0, y: 0 });
+  const targetScrollRef = useRef({ x: 0, y: 0 });
   const mouseRef = useRef({ nx: 0, ny: 0 });
+  const panRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
+    active: false,
+    lastX: 0,
+    lastY: 0,
+  });
 
   useEffect(() => {
     const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
     const onMove = (e: PointerEvent) => {
       mouseRef.current.nx = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
       mouseRef.current.ny = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+
+      if (panRef.current.active) {
+        const dx = e.clientX - panRef.current.lastX;
+        const dy = e.clientY - panRef.current.lastY;
+        panRef.current.lastX = e.clientX;
+        panRef.current.lastY = e.clientY;
+        targetScrollRef.current.x -= dx;
+        targetScrollRef.current.y -= dy;
+      }
+    };
+    const onUp = () => {
+      if (panRef.current.active) {
+        panRef.current.active = false;
+        setPanning(false);
+      }
     };
     window.addEventListener("resize", onResize);
     window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
     return () => {
       window.removeEventListener("resize", onResize);
       window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
   }, []);
 
@@ -725,8 +754,15 @@ export default function Library({
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
       if (inspectedKey) return;
+      if (e.shiftKey) {
+        targetScrollRef.current.x += e.deltaY !== 0 ? e.deltaY : e.deltaX;
+        return;
+      }
       const maxScroll = Math.max(0, height - viewport.h);
-      scrollRef.current = Math.max(0, Math.min(maxScroll, scrollRef.current + e.deltaY));
+      targetScrollRef.current.y = Math.max(0, Math.min(maxScroll, targetScrollRef.current.y + e.deltaY));
+      if (Math.abs(e.deltaX) > 0) {
+        targetScrollRef.current.x += e.deltaX;
+      }
     };
     window.addEventListener("wheel", onWheel, { passive: true });
     return () => window.removeEventListener("wheel", onWheel);
@@ -738,7 +774,10 @@ export default function Library({
         query={query}
         onQueryChange={(q) => {
           setQuery(q);
-          scrollRef.current = 0;
+          scrollRef.current.x = 0;
+          scrollRef.current.y = 0;
+          targetScrollRef.current.x = 0;
+          targetScrollRef.current.y = 0;
         }}
         sort={sort}
         onSortChange={setSort}
@@ -750,7 +789,20 @@ export default function Library({
         onClose={onClose}
       />
 
-      <div className="lib-canvas" style={{ cursor: hoveredKey ? "grab" : "default" }}>
+      <div
+        className="lib-canvas"
+        style={{ cursor: panning ? "grabbing" : hoveredKey ? "grab" : "default" }}
+        onMouseDown={(e) => {
+          if (e.button === 1 && !inspectedKey) {
+            e.preventDefault();
+            panRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
+            setPanning(true);
+          }
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1) e.preventDefault();
+        }}
+      >
         <Canvas
           flat
           shadows="percentage"
@@ -760,6 +812,7 @@ export default function Library({
           <ExpanseScene
             slots={slots}
             scrollRef={scrollRef}
+            targetScrollRef={targetScrollRef}
             mouseRef={mouseRef}
             hoveredKey={hoveredKey}
             inspectedKey={inspectedKey}

@@ -107,6 +107,7 @@ const OCCLUDER_INDICES = Array.from({ length: MAX_OCCLUDERS }, (_, i) => i);
 
 const ENTER_MS = 380;
 const EXIT_MS = 320;
+const PLAY_EXIT_MS = 820;
 const REST_Y = 20;
 const MAX_SCRIM_ALPHA = 0.94;
 const MAX_SHADOW_ALPHA = 0.14;
@@ -323,7 +324,7 @@ type Pose = {
 };
 
 type FlightState = {
-  mode: "waiting" | "enter" | "idle" | "exit" | "finishing";
+  mode: "waiting" | "enter" | "idle" | "exit" | "play-exit" | "finishing";
   startMs: number;
   durationMs: number;
   from: Pose | null;
@@ -332,6 +333,7 @@ type FlightState = {
   settledAtMs: number;
   enterFrames: number;
   finishFrames: number;
+  playTrackIdx: number;
 };
 
 type AnimState = {
@@ -344,6 +346,7 @@ type AnimState = {
   targetRotX: number;
   scale: number;
   slide: number;
+  discY: number;
   targetSlide: number;
   discAngle: number;
   discSpinVel: number;
@@ -359,9 +362,14 @@ type ChromeRefs = {
   scrim: React.RefObject<HTMLDivElement | null>;
   top: React.RefObject<HTMLDivElement | null>;
   dock: React.RefObject<HTMLDivElement | null>;
+  info: React.RefObject<HTMLDivElement | null>;
+  bar: React.RefObject<HTMLDivElement | null>;
 };
 
-type ControlRef = { tuckAndExit: () => void };
+type ControlRef = {
+  tuckAndExit: () => void;
+  playAndExit: (trackIdx: number) => void;
+};
 
 function drawFrontCanvas(c: HTMLCanvasElement, img: HTMLImageElement | null, title: string) {
   if (c.width !== TEX || c.height !== TEX) {
@@ -547,10 +555,43 @@ function hitBackCanvas(cx: number, cy: number, item: InspectItem, scrollY: numbe
 
 function applyChrome(chrome: ChromeRefs, scrimA: number, uiA: number, dockOffsetY = 0) {
   if (chrome.scrim.current) chrome.scrim.current.style.opacity = String(scrimA * MAX_SCRIM_ALPHA);
-  if (chrome.top.current) chrome.top.current.style.opacity = String(uiA);
+  if (chrome.top.current) {
+    chrome.top.current.style.opacity = String(uiA);
+    chrome.top.current.style.transform = `translate3d(0, 0, 0)`;
+  }
   if (chrome.dock.current) {
     chrome.dock.current.style.opacity = String(uiA);
     chrome.dock.current.style.transform = `translate3d(0, ${dockOffsetY.toFixed(2)}px, 0)`;
+  }
+  if (chrome.info.current) {
+    chrome.info.current.style.opacity = "1";
+    chrome.info.current.style.transform = "translate3d(0, 0, 0)";
+  }
+  if (chrome.bar.current) {
+    chrome.bar.current.style.opacity = "1";
+    chrome.bar.current.style.transform = "translate3d(0, 0, 0)";
+  }
+}
+
+function applyPlayExitChrome(chrome: ChromeRefs, scrimA: number, slideP: number) {
+  const e = easeInOutCubic(Math.max(0, Math.min(1, slideP)));
+  const fade = Math.max(0, 1 - e * 1.15);
+  if (chrome.scrim.current) chrome.scrim.current.style.opacity = String(scrimA * MAX_SCRIM_ALPHA);
+  if (chrome.top.current) {
+    chrome.top.current.style.opacity = String(fade);
+    chrome.top.current.style.transform = `translate3d(0, ${(-42 * e).toFixed(2)}px, 0)`;
+  }
+  if (chrome.dock.current) {
+    chrome.dock.current.style.opacity = "1";
+    chrome.dock.current.style.transform = "translate3d(0, 0, 0)";
+  }
+  if (chrome.info.current) {
+    chrome.info.current.style.opacity = String(fade);
+    chrome.info.current.style.transform = `translate3d(${(-48 * e).toFixed(2)}px, 0, 0)`;
+  }
+  if (chrome.bar.current) {
+    chrome.bar.current.style.opacity = String(fade);
+    chrome.bar.current.style.transform = `translate3d(${(48 * e).toFixed(2)}px, 0, 0)`;
   }
 }
 
@@ -584,6 +625,7 @@ function InspectScene(p: {
   origin: InspectOrigin | null;
   getOrigin?: () => InspectOrigin | null;
   onSourceHidden?: (hidden: boolean) => void;
+  keepSourceHiddenRef: React.MutableRefObject<boolean>;
   fmt: (s: number) => string;
   hasNext: boolean;
   hasAdd: boolean;
@@ -599,8 +641,9 @@ function InspectScene(p: {
   onAddTrackQueue?: (track: InspectTrack) => void;
   onEnterComplete: () => void;
   onExitComplete: () => void;
+  onPlayExitComplete: (trackIdx: number) => void;
 }) {
-  const { item, phase, openSeq, chrome, controlRef, scrollRef, scrollTick } = p;
+  const { item, phase, openSeq, chrome, controlRef, scrollRef, scrollTick, keepSourceHiddenRef } = p;
   const { camera, size, scene, gl, invalidate } = useThree();
   const rootRef = useRef<THREE.Group>(null);
   const jacketRef = useRef<THREE.Group>(null);
@@ -653,6 +696,7 @@ function InspectScene(p: {
     settledAtMs: 0,
     enterFrames: 0,
     finishFrames: 0,
+    playTrackIdx: 0,
   });
 
   const animRef = useRef<AnimState>({
@@ -665,6 +709,7 @@ function InspectScene(p: {
     targetRotX: 0,
     scale: 1,
     slide: DISC_TUCKED,
+    discY: 0,
     targetSlide: DISC_REST,
     discAngle: 0,
     discSpinVel: 0,
@@ -855,6 +900,7 @@ function InspectScene(p: {
     a.targetRotX = 0;
     a.scale = reduced ? 1 : start.scale;
     a.slide = reduced ? DISC_REST : DISC_TUCKED;
+    a.discY = 0;
     a.targetSlide = DISC_REST;
     a.discAngle = 0;
     a.discSpinVel = 0;
@@ -877,7 +923,7 @@ function InspectScene(p: {
       rootRef.current.visible = reduced || hasArtReady;
     }
     if (jacketRef.current) jacketRef.current.rotation.set(a.rotX, a.rotY, 0);
-    if (discGroupRef.current) discGroupRef.current.position.set(a.slide, 0, 0);
+    if (discGroupRef.current) discGroupRef.current.position.set(a.slide, a.discY, 0);
     if (discSpinRef.current) discSpinRef.current.rotation.z = 0;
     if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
     syncLight(lightRef.current, ambientRef.current, a.posX, a.posY, a.posZ, reduced ? 0 : Math.min(1, a.rotX / 1.0), startOrigin?.light, reduced ? 0 : 1);
@@ -933,15 +979,16 @@ function InspectScene(p: {
     animRef.current.dragging = "none";
     animRef.current.discHovered = false;
     animRef.current.suppressDiscHover = false;
+    animRef.current.discY = 0;
     const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
     applyCameraRig(camera as THREE.PerspectiveCamera, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
     if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
     if (rootRef.current) rootRef.current.visible = false;
     if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
     applyChrome(chrome, 0, 0, 10);
-    setSourceHidden(false);
+    if (!keepSourceHiddenRef.current) setSourceHidden(false);
     invalidate();
-  }, [phase, camera, size.width, size.height, chrome, invalidate, setSourceHidden]);
+  }, [phase, camera, size.width, size.height, chrome, invalidate, setSourceHidden, keepSourceHiddenRef]);
 
   useEffect(() => {
     controlRef.current = {
@@ -988,6 +1035,46 @@ function InspectScene(p: {
           vpX: target.vpX, vpY: target.vpY, camDistPx: target.camDistPx,
         };
         syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, liveOrigin, worldPerPx);
+        invalidate();
+      },
+      playAndExit: (trackIdx: number) => {
+        clearTimeout(waitTimerRef.current);
+        const fl = flightRef.current;
+        const a = animRef.current;
+        a.dragging = "none";
+        a.discHovered = false;
+
+        if (prefersReducedMotion() || fl.mode === "waiting") {
+          fl.mode = "idle";
+          fl.exitFired = true;
+          if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
+          if (rootRef.current) rootRef.current.visible = false;
+          if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
+          applyChrome(chrome, 0, 0, 10);
+          pRef.current.onPlayExitComplete(trackIdx);
+          return;
+        }
+
+        const c = camCacheRef.current;
+        const { worldPerPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
+        const curVpX = size.width / 2 - c.ox;
+        const curVpY = size.height / 2 - c.oy;
+        const curCamDistPx = Math.max(100, c.z / worldPerPx);
+
+        fl.mode = "play-exit";
+        fl.startMs = 0;
+        fl.durationMs = PLAY_EXIT_MS;
+        fl.exitFired = false;
+        fl.playTrackIdx = trackIdx;
+        fl.from = {
+          x: a.posX, y: a.posY, z: a.posZ, scale: a.scale, rotX: a.rotX, rotY: a.rotY,
+          slide: a.slide, vpX: curVpX, vpY: curVpY, camDistPx: curCamDistPx,
+        };
+        fl.to = {
+          x: 0, y: REST_Y, z: 0, scale: 1, rotX: 0, rotY: shortestToFront(a.rotY),
+          slide: DISC_OUT, vpX: size.width / 2, vpY: size.height / 2, camDistPx: curCamDistPx,
+        };
+        if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
         invalidate();
       },
     };
@@ -1135,7 +1222,6 @@ function InspectScene(p: {
         fl.startMs = 0;
         return;
       }
-      // Give the source a couple of frames to draw before fading over it.
       if (fl.finishFrames < 3) return;
       if (fl.startMs === 0) fl.startMs = now;
       const fade = Math.min(1, (now - fl.startMs) / LAND_FADE_MS);
@@ -1153,7 +1239,46 @@ function InspectScene(p: {
       return;
     }
 
-    if (fl.mode === "enter") {
+    if (fl.mode === "play-exit" && fl.from && fl.to) {
+      if (fl.startMs === 0) fl.startMs = now;
+      const t = Math.max(0, Math.min(1, (now - fl.startMs) / fl.durationMs));
+      const f = fl.from;
+      const to = fl.to;
+
+      // Stage 1: buttons, text, and top close button physically slide off
+      const uiSlideP = Math.min(1, t / 0.36);
+      // Stage 2: backdrop scrim fades out
+      const scrimFadeP = Math.max(0, Math.min(1, (t - 0.16) / 0.44));
+      const scrimA = 1 - easeOutCubic(scrimFadeP);
+      // Stage 3: vinyl slides out the right-side opening while the sleeve drops completely off-screen
+      const discP = Math.max(0, Math.min(1, (t - 0.22) / 0.78));
+      const discE = easeInOutCubic(discP);
+      const orientE = easeOutCubic(Math.min(1, t / 0.32));
+
+      applyPlayExitChrome(chrome, scrimA, uiSlideP);
+
+      a.posX = f.x + (to.x - f.x) * orientE;
+      a.posY = f.y + (to.y - f.y) * orientE - Math.pow(discE, 1.65) * 760;
+      a.posZ = f.z + (to.z - f.z) * orientE;
+      a.scale = f.scale + (to.scale - f.scale) * orientE;
+      a.rotX = f.rotX + (to.rotX - f.rotX) * orientE;
+      a.rotY = f.rotY + (to.rotY - f.rotY) * orientE;
+      // Slide disc cleanly out the right side (+X), keeping Y at 0
+      a.slide = f.slide + Math.pow(discE, 1.5) * 780;
+      a.discY = 0;
+      a.discAngle += dt * (2.5 + discE * 12);
+
+      if (shadowMatRef.current) shadowMatRef.current.opacity = MAX_SHADOW_ALPHA * scrimA;
+
+      if (t >= 1 && !fl.exitFired) {
+        fl.exitFired = true;
+        fl.mode = "idle";
+        if (rootRef.current) rootRef.current.visible = false;
+        if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
+        applyChrome(chrome, 0, 0, 10);
+        pRef.current.onPlayExitComplete(fl.playTrackIdx);
+      }
+    } else if (fl.mode === "enter") {
       const liveOrigin = pRef.current.getOrigin?.() ?? pRef.current.origin;
       if (!fl.from) {
         const start = originToPose(liveOrigin, size.width, size.height, worldPerPx, camDistPx);
@@ -1199,9 +1324,9 @@ function InspectScene(p: {
       a.rotX = f.rotX + (to.rotX - f.rotX) * e;
       a.rotY = 0;
       a.slide = DISC_TUCKED + (DISC_REST - DISC_TUCKED) * discE;
+      a.discY = 0;
       lightBlend = f.rotX > 0.15 ? 1 - e : 0;
       sourceLight = liveOrigin?.light;
-      // Uses t, not e: easeOutQuart would finish most of the fade almost at once.
       sourceMix = 1 - easeInOutCubic(t);
 
       const scrimA = easeOutCubic(Math.min(1, t / 0.7));
@@ -1224,6 +1349,7 @@ function InspectScene(p: {
         a.targetRotX = 0;
         a.targetRotY = 0;
         a.slide = DISC_REST;
+        a.discY = 0;
         a.targetSlide = DISC_REST;
         lightBlend = 0;
         applyChrome(chrome, 1, 1, 0);
@@ -1264,6 +1390,7 @@ function InspectScene(p: {
       a.rotX = f.rotX + (to.rotX - f.rotX) * e;
       a.rotY = f.rotY + (to.rotY - f.rotY) * e;
       a.slide = f.slide + (DISC_TUCKED - f.slide) * tuckE;
+      a.discY = 0;
       lightBlend = to.rotX > 0.15 ? e : 0;
       sourceLight = (liveOrigin ?? pRef.current.origin)?.light;
       sourceMix = e;
@@ -1300,6 +1427,7 @@ function InspectScene(p: {
       a.rotY += (a.targetRotY + paraY - a.rotY) * k;
       a.rotX += (a.targetRotX + paraX - a.rotX) * k;
       a.slide += (goalSlide - a.slide) * Math.min(1, dt * (a.dragging === "disc" ? 24 : 11));
+      a.discY = 0;
 
       const shift = Math.max(0, (a.slide - DISC_REST) * 0.46);
       const targetPosX = -shift * Math.cos(a.rotY);
@@ -1319,7 +1447,7 @@ function InspectScene(p: {
       rootRef.current.scale.setScalar(a.scale);
     }
     if (jacketRef.current) jacketRef.current.rotation.set(a.rotX, a.rotY, 0);
-    if (discGroupRef.current) discGroupRef.current.position.set(a.slide, 0, 0);
+    if (discGroupRef.current) discGroupRef.current.position.set(a.slide, a.discY, 0);
     if (discSpinRef.current) discSpinRef.current.rotation.z = -a.discAngle;
     if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
     syncLight(lightRef.current, ambientRef.current, a.posX, a.posY, a.posZ, lightBlend, sourceLight, sourceMix);
@@ -1348,7 +1476,7 @@ function InspectScene(p: {
 
   const beginDrag = (e: ThreeEvent<PointerEvent>, mode: "jacket" | "disc", backCandidate: BackHit = null) => {
     const fl = flightRef.current;
-    if (fl.mode === "exit" || fl.mode === "finishing" || fl.mode === "waiting" || !isLiveRef.current) return;
+    if (fl.mode === "exit" || fl.mode === "play-exit" || fl.mode === "finishing" || fl.mode === "waiting" || !isLiveRef.current) return;
     e.stopPropagation();
     settleEnterIfDragging();
     const a = animRef.current;
@@ -1437,7 +1565,7 @@ function InspectScene(p: {
             onPointerOver={(e) => {
               e.stopPropagation();
               const fl = flightRef.current;
-              if (fl.mode === "exit" || fl.mode === "finishing") return;
+              if (fl.mode === "exit" || fl.mode === "play-exit" || fl.mode === "finishing") return;
               animRef.current.discHovered = true;
               if (animRef.current.dragging === "none") pRef.current.onCursorChange("ew-resize");
             }}
@@ -1561,14 +1689,20 @@ export default function Inspect(p: Props) {
   const scrimRef = useRef<HTMLDivElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
-  const chrome = useMemo<ChromeRefs>(() => ({ scrim: scrimRef, top: topRef, dock: dockRef }), []);
+  const infoRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const chrome = useMemo<ChromeRefs>(
+    () => ({ scrim: scrimRef, top: topRef, dock: dockRef, info: infoRef, bar: barRef }),
+    []
+  );
 
   const scrollRef = useRef(0);
   const isBackRef = useRef(false);
   const lastDragEndRef = useRef(0);
   const closingRef = useRef(false);
+  const keepSourceHiddenRef = useRef(false);
   const prevOpenKeyRef = useRef<string | null>(null);
-  const controlRef = useRef<ControlRef>({ tuckAndExit: () => {} });
+  const controlRef = useRef<ControlRef>({ tuckAndExit: () => {}, playAndExit: () => {} });
 
   const handleSideChange = useCallback((isBack: boolean) => { isBackRef.current = isBack; }, []);
   const itemKey = item ? `${item.source}:${item.title}:${item.tracks[0]?.id ?? ""}` : null;
@@ -1580,6 +1714,7 @@ export default function Inspect(p: Props) {
       setDisplayItem(item);
       if (isNewOpen) {
         closingRef.current = false;
+        keepSourceHiddenRef.current = false;
         scrollRef.current = 0;
         setScrollTick((t) => t + 1);
         setPhase("enter");
@@ -1593,7 +1728,7 @@ export default function Inspect(p: Props) {
       prevOpenKeyRef.current = null;
       setDisplayItem(null);
       setPhase("closed");
-      pRef.current.onSourceHidden?.(false);
+      if (!keepSourceHiddenRef.current) pRef.current.onSourceHidden?.(false);
       pRef.current.onPhaseChange?.("closed");
     }
   }, [item, itemKey]);
@@ -1610,6 +1745,7 @@ export default function Inspect(p: Props) {
 
   const handleExitComplete = useCallback(() => {
     closingRef.current = false;
+    keepSourceHiddenRef.current = false;
     prevOpenKeyRef.current = null;
     setDisplayItem(null);
     setPhase("closed");
@@ -1618,12 +1754,32 @@ export default function Inspect(p: Props) {
     pRef.current.onClose();
   }, []);
 
+  const handlePlayExitComplete = useCallback((trackIdx: number) => {
+    closingRef.current = false;
+    keepSourceHiddenRef.current = true;
+    prevOpenKeyRef.current = null;
+    setDisplayItem(null);
+    setPhase("closed");
+    pRef.current.onPhaseChange?.("closed");
+  }, []);
+
   const triggerClose = useCallback(() => {
     if (closingRef.current || phase === "closed") return;
     closingRef.current = true;
+    keepSourceHiddenRef.current = false;
     setPhase("exit");
     pRef.current.onPhaseChange?.("exit");
     controlRef.current.tuckAndExit();
+  }, [phase]);
+
+  const triggerPlay = useCallback((trackIdx = 0) => {
+    if (closingRef.current || phase === "closed") return;
+    closingRef.current = true;
+    keepSourceHiddenRef.current = true;
+    setPhase("exit");
+    pRef.current.onPhaseChange?.("exit");
+    pRef.current.onPlay(trackIdx);
+    controlRef.current.playAndExit(trackIdx);
   }, [phase]);
 
   useEffect(() => {
@@ -1709,6 +1865,7 @@ export default function Inspect(p: Props) {
             origin={origin ?? null}
             getOrigin={getOrigin}
             onSourceHidden={onSourceHidden}
+            keepSourceHiddenRef={keepSourceHiddenRef}
             fmt={fmt}
             hasNext={Boolean(p.onPlayTrackNext)}
             hasAdd={Boolean(p.onAddTrackQueue)}
@@ -1719,23 +1876,24 @@ export default function Inspect(p: Props) {
             controlRef={controlRef}
             onSideChange={handleSideChange}
             onCursorChange={setCursor}
-            onPlayTrack={(tIdx) => pRef.current.onPlay(tIdx)}
+            onPlayTrack={triggerPlay}
             onPlayTrackNext={p.onPlayTrackNext}
             onAddTrackQueue={p.onAddTrackQueue}
             onEnterComplete={handleEnterComplete}
             onExitComplete={handleExitComplete}
+            onPlayExitComplete={handlePlayExitComplete}
           />
         </Canvas>
       </div>
 
       <div ref={dockRef} className="insp-dock">
-        <div className="insp-info">
+        <div ref={infoRef} className="insp-info">
           <p className="insp-title">{activeItem.title}</p>
           <p className="insp-sub">{metaLine}</p>
         </div>
 
-        <div className="insp-bar">
-          <button className="insp-btn insp-btn-play" onClick={() => pRef.current.onPlay(0)}>Play</button>
+        <div ref={barRef} className="insp-bar">
+          <button className="insp-btn insp-btn-play" onClick={() => triggerPlay(0)}>Play</button>
 
           {activeItem.source === "library" && activeItem.inQueue && (
             <span className="insp-status"><i />In queue</span>

@@ -1,4 +1,3 @@
-
 .tray {
   position: absolute;
   right: calc(40px * var(--s, 1));
@@ -16,6 +15,35 @@
 }
 .tray.open { transform: none; }
 
+/* View-transition choreography: sync queue tray with Listen <-> Library */
+.tray.open.phase-exit-listen,
+.tray.open.phase-blank-to-library {
+  transform: translateX(calc(100% + 40px * var(--s, 1) + 24px));
+  transition: transform 0.45s cubic-bezier(0.65, 0, 0.35, 1);
+  pointer-events: none;
+}
+
+.tray.open.phase-enter-library {
+  transform: none;
+  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.45s;
+}
+
+.tray.open.phase-exit-library {
+  transform: translateX(calc(100% + 40px * var(--s, 1) + 24px));
+  transition: transform 0.38s cubic-bezier(0.65, 0, 0.35, 1);
+  pointer-events: none;
+}
+
+.tray.open.phase-enter-listen {
+  transform: translateX(calc(100% + 40px * var(--s, 1) + 24px));
+  transition: none !important;
+  pointer-events: none;
+}
+
+.tray.open.phase-settle-listen {
+  transform: none;
+  transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.32s;
+}
 
 .hq-bin-host {
   position: relative;
@@ -63,7 +91,6 @@
 .qbtn.on { background: var(--ink); border-color: var(--ink); color: var(--plate); opacity: 1; }
 .qbtn.on-accent { background: var(--accent); border-color: var(--accent); color: var(--ink); opacity: 1; }
 
-
 .bin-well {
   position: relative;
   flex: 1;
@@ -97,5 +124,13 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tray { transition-duration: 0.01s; }
+  .tray,
+  .tray.open.phase-exit-listen,
+  .tray.open.phase-blank-to-library,
+  .tray.open.phase-enter-library,
+  .tray.open.phase-exit-library,
+  .tray.open.phase-settle-listen {
+    transition-duration: 0.01s !important;
+    transition-delay: 0s !important;
+  }
 }

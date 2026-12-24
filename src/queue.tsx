@@ -54,6 +54,7 @@ type Props = {
   liveFrac: number;
   orientation?: Orientation;
   variant?: "tray" | "embedded";
+  viewPhase?: string;
   title?: string;
   emptyText?: string;
   activeOnPlatterId?: string | null;
@@ -908,7 +909,7 @@ function CrateScene(p: {
   const discRefs = useRef<(THREE.Mesh | null)[]>([]);
   const bookendRef = useRef<THREE.Group | null>(null);
   const shadowProxyRef = useRef<THREE.Mesh | null>(null);
-  const animMap = useRef<Map<string, SleeveAnim>>(new Map());
+  const animMap = useRef(new Map());
   const prevHiddenRef = useRef<Set<string>>(new Set());
   const prevInspectedIdRef = useRef<string | null>(inspectedId);
   const prevPhaseRef = useRef<InspectPhase>(inspectPhase);
@@ -1500,6 +1501,7 @@ export default function QueueBin(p: Props) {
     liveFrac,
     orientation = "vertical",
     variant = "tray",
+    viewPhase,
     title = orientation === "horizontal" ? "Queue Rail" : "Queue",
     emptyText = "Nothing queued.",
     inspectedId = null,
@@ -1646,7 +1648,10 @@ export default function QueueBin(p: Props) {
 
   const totalSecs = items.reduce((sum, it) => sum + (it.duration || 0), 0);
   const showCanvas = isH || items.length > 0;
-  const hostClass = variant === "embedded" ? "hq-bin-host" : "tray" + (open ? " open" : "");
+  const hostClass =
+    variant === "embedded"
+      ? "hq-bin-host"
+      : "tray" + (open ? " open" : "") + (viewPhase ? ` phase-${viewPhase}` : "");
 
   return (
     <aside className={hostClass}>

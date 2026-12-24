@@ -57,7 +57,7 @@
   justify-content: flex-end;
   pointer-events: none;
   opacity: 0;
-  will-change: opacity;
+  will-change: opacity, transform;
 }
 
 .insp-close {
@@ -111,6 +111,7 @@
 .insp-info {
   min-width: 0;
   max-width: 50vw;
+  will-change: transform, opacity;
 }
 .insp-title {
   margin: 0;
@@ -137,6 +138,7 @@
   align-items: center;
   gap: 6px;
   flex-wrap: nowrap;
+  will-change: transform, opacity;
 }
 .insp-overlay.closing .insp-close,
 .insp-overlay.closing .insp-bar {

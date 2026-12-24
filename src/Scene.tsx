@@ -8,7 +8,7 @@ export const platterRadius = (w: number, h: number) => Math.min(w, h) * 0.34;
 
 const DEPTH = 14;
 const PLATTER_TOP = -9;
-const LIFT = 170;
+const LIFT = 260;
 const RPM = (100 / 3) * (Math.PI / 30);
 const easeIn = (t: number) => t * t * t;
 
@@ -54,10 +54,8 @@ function labelTex(artist: string, title: string) {
 function useTex(url: string | null) {
   const [t, setT] = useState<THREE.Texture | null>(null);
   useEffect(() => {
-    if (!url) {
-      setT(null);
-      return;
-    }
+    setT(null);
+    if (!url) return;
     let dead = false;
     let loaded: THREE.Texture | null = null;
     new THREE.TextureLoader().load(url, (tex) => {
@@ -253,7 +251,8 @@ function Deck({
       st.key = trackKey;
       st.t = 0;
       if (trackKey === null) {
-        st.phase = st.has ? "eject" : "idle";
+        st.has = false;
+        st.phase = "idle";
       } else if (instantSeatKey && trackKey === instantSeatKey) {
         st.has = true;
         st.phase = "idle";
@@ -296,11 +295,11 @@ function Deck({
         st.t = 0;
       }
     } else if (st.phase === "drop") {
-      st.t += dt / 0.6;
+      st.t += dt / 0.9;
       const k = easeOutCubic(Math.min(st.t, 1));
       z = (1 - k) * LIFT;
-      tilt = (1 - k) * 0.18;
-      sc = 1 + (z / LIFT) * 0.06;
+      tilt = (1 - k) * 0.22;
+      sc = 1 + (z / LIFT) * 0.08;
       if (st.t >= 1) {
         st.phase = "idle";
         justSeated = true;

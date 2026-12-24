@@ -53,7 +53,6 @@ Most of the recent work has gone into getting the 3D sleeve transitions, depth c
 
 ## Whats next
 Upcoming feature and rough roadmap:
-* Library Overhaul + Search / Filter / Sort
 * Local Playback Stats & Listening History
 * Link-Based yt-dlp Downloader
 * Synced Lyrics (.lrc / Embedded)

@@ -172,14 +172,12 @@ export function Instruments(p: {
     <>
       <svg className="ring" width={w} height={h}>
         {Array.from({ length: 120 }, (_, i) => {
-          const major = i % 10 === 0;
-          const isBoundary = boundaryTicks.has(i);
+          const isBoundary = i === 0 || boundaryTicks.has(i);
           const pos = i / 120;
-          const isPlayedTrack = pos < trackStartFrac;
-          const isCurrentProgress = pos >= trackStartFrac && pos < globalFrac;
-          const stroke = isCurrentProgress ? "#ff4f1f" : "#171716";
-          const strokeOpacity = isCurrentProgress ? 1 : isPlayedTrack ? 0.85 : isBoundary ? 0.9 : major ? 0.55 : 0.28;
-          const len = isBoundary ? 18 : major ? 14 : 7;
+          const isPlayed = pos < globalFrac;
+          const stroke = isPlayed ? "#ff4f1f" : "#171716";
+          const strokeOpacity = isPlayed ? 1 : isBoundary ? 0.9 : 0.28;
+          const len = isBoundary ? 18 : 7;
 
           return (
             <line
@@ -188,7 +186,7 @@ export function Instruments(p: {
               transform={`rotate(${(i / 120) * 360} ${cx} ${cy})`}
               stroke={stroke}
               strokeOpacity={strokeOpacity}
-              strokeWidth={isBoundary ? 2.5 : major ? 2 : 1.5}
+              strokeWidth={isBoundary ? 2.5 : 1.5}
             />
           );
         })}
