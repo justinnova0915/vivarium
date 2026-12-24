@@ -1,13 +1,13 @@
 .tray {
   position: absolute;
-  right: calc(40px * var(--s, 1));
+  right: 0;
   top: calc(104px * var(--s, 1));
   bottom: calc(40px * var(--s, 1));
   width: 316px;
   padding: 16px;
   background: var(--well);
   box-shadow: inset 2px 2px 0 rgba(23, 23, 22, 0.14), inset -1px -1px 0 rgba(255, 255, 255, 0.6);
-  transform: translateX(calc(100% + 40px * var(--s, 1) + 24px));
+  transform: translateX(100%);
   transition: transform 0.45s cubic-bezier(0.2, 0.9, 0.3, 1);
   display: flex;
   flex-direction: column;
@@ -18,7 +18,7 @@
 /* View-transition choreography: sync queue tray with Listen <-> Library */
 .tray.open.phase-exit-listen,
 .tray.open.phase-blank-to-library {
-  transform: translateX(calc(100% + 40px * var(--s, 1) + 24px));
+  transform: translateX(100%);
   transition: transform 0.45s cubic-bezier(0.65, 0, 0.35, 1);
   pointer-events: none;
 }
@@ -29,13 +29,13 @@
 }
 
 .tray.open.phase-exit-library {
-  transform: translateX(calc(100% + 40px * var(--s, 1) + 24px));
+  transform: translateX(100%);
   transition: transform 0.38s cubic-bezier(0.65, 0, 0.35, 1);
   pointer-events: none;
 }
 
 .tray.open.phase-enter-listen {
-  transform: translateX(calc(100% + 40px * var(--s, 1) + 24px));
+  transform: translateX(100%);
   transition: none !important;
   pointer-events: none;
 }

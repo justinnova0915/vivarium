@@ -232,7 +232,7 @@ function makeCrateTex(isH: boolean, isWall: boolean) {
   } else {
     g.fillStyle = isWall ? "rgba(23,23,22,0.18)" : "rgba(23,23,22,0.14)";
     g.fillRect(0, 0, c.width, 1.5);
-    g.fillStyle = isWall ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.2)";
+    g.fillStyle = "rgba(255,255,255,0.22)";
     g.fillRect(0, 1.5, c.width, isWall ? 1.5 : 1);
     if (!isWall) {
       g.fillStyle = "rgba(23,23,22,0.34)";
@@ -717,6 +717,7 @@ function Sleeve3D(p: {
   onHitRef: (el: THREE.Group | null) => void;
   onDiscRef: (el: THREE.Mesh | null) => void;
   onHover: (i: number) => void;
+  onPointerDown?: (clientY: number) => void;
   onClick: () => void;
 }) {
   const {
@@ -767,6 +768,12 @@ function Sleeve3D(p: {
   const handleOver = (e: ThreeEvent<PointerEvent>) => {
     e.stopPropagation();
     if (!ignorePointer.current && !extractRef.current && !inspectedIdRef.current) p.onHover(i);
+  };
+
+  const handleDown = (e: ThreeEvent<PointerEvent>) => {
+    if (e.button !== 0 || isH || extractRef.current || inspectedIdRef.current) return;
+    e.stopPropagation();
+    p.onPointerDown?.(e.clientY);
   };
 
   const handleClick = (e: ThreeEvent<MouseEvent>) => {
@@ -834,7 +841,12 @@ function Sleeve3D(p: {
   return (
     <>
       <group ref={p.onHitRef} position={[0, basePos, 2]}>
-        <mesh position={[0, hitCenterY, 0]} onPointerOver={handleOver} onClick={handleClick}>
+        <mesh
+          position={[0, hitCenterY, 0]}
+          onPointerOver={handleOver}
+          onPointerDown={handleDown}
+          onClick={handleClick}
+        >
           <planeGeometry args={[W + HIT_CROSS_PAD, hitH]} />
           <meshBasicMaterial transparent opacity={0} depthWrite={false} />
         </mesh>
@@ -846,6 +858,7 @@ function Sleeve3D(p: {
         position={[0, basePos, 0]}
         rotation={[REST_RX, 0, 0]}
         onPointerOver={handleOver}
+        onPointerDown={handleDown}
         onClick={handleClick}
       >
         <group position={[0, -H / 2, 0]}>
@@ -896,6 +909,7 @@ function CrateScene(p: {
   onSetHover: (i: number | null) => void;
   onInspectSleeve: (i: number, origin?: InspectOrigin) => void;
   onLaunch?: (i: number, origin: DiscLaunch) => void;
+  onReorder?: (from: number, to: number) => void;
   onDropTargets?: (seq: number, targets: DropTarget[]) => void;
 }) {
   const {
@@ -917,12 +931,16 @@ function CrateScene(p: {
   const proxyFlightRef = useRef<ProxyFlight | null>(null);
   const raycasterRef = useRef(new THREE.Raycaster());
   const handledDropSeqRef = useRef(0);
+  const dragIdxRef = useRef<{ idx: number; startY: number; moved: boolean } | null>(null);
+  const suppressClickRef = useRef(0);
   const itemsRef = useRef(items);
   const onLaunchRef = useRef(p.onLaunch);
+  const onReorderRef = useRef(p.onReorder);
   const onDropTargetsRef = useRef(p.onDropTargets);
   const onSetHoverRef = useRef(p.onSetHover);
   itemsRef.current = items;
   onLaunchRef.current = p.onLaunch;
+  onReorderRef.current = p.onReorder;
   onDropTargetsRef.current = p.onDropTargets;
   onSetHoverRef.current = p.onSetHover;
 
@@ -950,7 +968,7 @@ function CrateScene(p: {
     const y = rect.top + (-TMP_ORIGIN_C.y * 0.5 + 0.5) * rect.height;
     const edgeX = rect.left + (TMP_ORIGIN_E.x * 0.5 + 0.5) * rect.width;
     const sizePx = Math.max(40, Math.abs(edgeX - x) * 2);
-    const anim = animMap.current.get(item.id);
+    const anim = animMap.current.get(item.id) as SleeveAnim | undefined;
     const rotX = isH ? 0 : (anim?.rotX ?? REST_RX);
 
     const unitPx = isH ? size.height / H_WORLD_H : 1;
@@ -992,7 +1010,7 @@ function CrateScene(p: {
       const lastOccIdx = Math.min(itemsRef.current.length - 1, i + 6);
       for (let j = i + 1; j <= lastOccIdx; j++) {
         const gj = groupRefs.current[j];
-        const sj = animMap.current.get(itemsRef.current[j].id);
+        const sj = animMap.current.get(itemsRef.current[j].id) as SleeveAnim | undefined;
         if (!gj || !gj.visible || !sj) continue;
         occluders.push({
           x: -camera.position.x,
@@ -1081,6 +1099,30 @@ function CrateScene(p: {
     return bestI;
   }, [gl, camera, isH]);
 
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const d = dragIdxRef.current;
+      if (!d || isH) return;
+      if (Math.abs(e.clientY - d.startY) > 10) d.moved = true;
+      if (!d.moved) return;
+      const hit = pickSleeveAtClient(e.clientX, e.clientY);
+      if (hit !== null && hit !== d.idx) {
+        onReorderRef.current?.(d.idx, hit);
+        d.idx = hit;
+      }
+    };
+    const onUp = () => {
+      if (dragIdxRef.current?.moved) suppressClickRef.current = performance.now();
+      dragIdxRef.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [isH, pickSleeveAtClient]);
+
   const isPointerOverSlot = useCallback((id: string): boolean => {
     const pt = lastPointerRef.current;
     const well = wellRef.current;
@@ -1104,7 +1146,7 @@ function CrateScene(p: {
         id: inspectedId,
         startMs: performance.now(),
         durationMs: INSPECT_ENTER_MS,
-        startRotX: isH ? 0 : (animMap.current.get(inspectedId)?.rotX ?? 0),
+        startRotX: isH ? 0 : ((animMap.current.get(inspectedId) as SleeveAnim | undefined)?.rotX ?? 0),
       };
     } else if (inspectPhase === "exit" && prevPhase !== "exit" && inspectedId) {
       const keepOpen = isPointerOverSlot(inspectedId);
@@ -1118,7 +1160,7 @@ function CrateScene(p: {
         id: inspectedId,
         startMs: performance.now(),
         durationMs: INSPECT_EXIT_MS,
-        startRotX: isH ? 0 : (animMap.current.get(inspectedId)?.rotX ?? 0),
+        startRotX: isH ? 0 : ((animMap.current.get(inspectedId) as SleeveAnim | undefined)?.rotX ?? 0),
       };
     } else if (inspectPhase === "idle" || inspectPhase === "closed") {
       proxyFlightRef.current = null;
@@ -1276,7 +1318,7 @@ function CrateScene(p: {
       for (let i = 0; i < count; i++) {
         const t = items[i];
         const baseX = leftOriginX + i * STEP_H_FLAT;
-        let s = map.get(t.id);
+        let s = map.get(t.id) as SleeveAnim | undefined;
         if (!s) {
           s = { pos: baseX, rotX: 0, tz: FLAT_REST_Z, discPeek: 0 };
           map.set(t.id, s);
@@ -1318,7 +1360,7 @@ function CrateScene(p: {
       prevHiddenRef.current = hiddenSet;
 
       if (bookendRef.current && count > 0) {
-        const last = map.get(items[count - 1].id)!;
+        const last = map.get(items[count - 1].id) as SleeveAnim;
         const discRight = last.pos + W / 2 + DISC_BASE_X + last.discPeek + DISC_R;
         const targetRearX = Math.max(last.pos + W + BOOKEND_GAP, discRight + 6);
         bookendRef.current.position.x += (targetRearX + BOOKEND_THICK / 2 - bookendRef.current.position.x) * k;
@@ -1334,17 +1376,20 @@ function CrateScene(p: {
     const exIdx = ex ? items.findIndex((t) => t.id === ex.id) : -1;
     if (ex && exIdx === -1) extractRef.current = null;
 
+    const isDraggingQueue = Boolean(dragIdxRef.current?.moved);
+
     for (let i = 0; i < count; i++) {
       const t = items[i];
-      let s = map.get(t.id);
+      let s = map.get(t.id) as SleeveAnim | undefined;
       if (!s) {
-        s = { pos: origin - i * STEP_V, rotX: REST_RX, tz: 0, discPeek: 0 };
+        // Drop-in animation for newly queued sleeves
+        s = { pos: origin - i * STEP_V + 110, rotX: 0, tz: 90, discPeek: 0 };
         map.set(t.id, s);
       }
 
       const isInspected = inspectedId === t.id;
       const holdOpenForInspect = isInspected && (inspectPhase !== "exit" || exitKeepOpenRef.current);
-      const isActiveTarget = (ex && exIdx === i) || hoverIdx === i || holdOpenForInspect;
+      const isActiveTarget = (ex && exIdx === i) || (!isDraggingQueue && hoverIdx === i) || holdOpenForInspect;
       const rate = ex && exIdx === i ? Math.min(1, dt * 20) : k;
       const targetRx = isActiveTarget ? 0 : REST_RX;
       const targetTz = isActiveTarget ? 2 : 0;
@@ -1360,7 +1405,7 @@ function CrateScene(p: {
 
     for (let i = 0; i < count; i++) {
       const t = items[i];
-      const s = map.get(t.id)!;
+      const s = map.get(t.id) as SleeveAnim;
       const basePos = origin - i * STEP_V;
       let nextPos = basePos;
 
@@ -1368,7 +1413,8 @@ function CrateScene(p: {
         const sep = minSepV(prevRot, s.rotX);
         nextPos = Math.min(basePos, prevPos - sep);
       }
-      s.pos = nextPos;
+      // Smoothly slide sleeves into their new reordered slot
+      s.pos += (nextPos - s.pos) * Math.min(1, dt * 16);
 
       const isExtractingThis = ex && exIdx === i;
       const isInspected = inspectedId === t.id;
@@ -1379,7 +1425,7 @@ function CrateScene(p: {
       const targetPeek = liftedClear
         ? isExtractingThis
           ? Math.min(28, maxPeekCanvas)
-          : hoverIdx === i && !isInspected
+          : !isDraggingQueue && hoverIdx === i && !isInspected
             ? Math.min(FLAT_DISC_PEEK, maxPeekCanvas)
             : 0
         : 0;
@@ -1414,7 +1460,7 @@ function CrateScene(p: {
     if (!proxyDriven) updateShadowProxy(0, 0, 0, 0, false);
 
     if (bookendRef.current && count > 0) {
-      const last = map.get(items[count - 1].id)!;
+      const last = map.get(items[count - 1].id) as SleeveAnim;
       const openFrac = (REST_RX - last.rotX) / REST_RX;
       const bGap = BOOKEND_GAP + (GAP - BOOKEND_GAP) * openFrac;
       const lastExtent = H * Math.cos(last.rotX) + (THICK / 2) * Math.sin(last.rotX);
@@ -1425,7 +1471,7 @@ function CrateScene(p: {
     if (ex && !ex.fired && exIdx >= 0) {
       ex.elapsed += dt;
       const t = items[exIdx];
-      const s = map.get(t.id)!;
+      const s = map.get(t.id) as SleeveAnim;
       const grp = groupRefs.current[exIdx];
       const dm = discRefs.current[exIdx];
 
@@ -1483,7 +1529,13 @@ function CrateScene(p: {
             onHitRef={(el) => { hitGroupRefs.current[i] = el; }}
             onDiscRef={(el) => { discRefs.current[i] = el; }}
             onHover={(idxHover) => p.onSetHover(idxHover)}
-            onClick={() => p.onInspectSleeve(i, measureOrigin(i))}
+            onPointerDown={(clientY) => {
+              dragIdxRef.current = { idx: i, startY: clientY, moved: false };
+            }}
+            onClick={() => {
+              if (dragIdxRef.current?.moved || performance.now() - suppressClickRef.current < 220) return;
+              p.onInspectSleeve(i, measureOrigin(i));
+            }}
           />
         );
       })}
@@ -1735,6 +1787,7 @@ export default function QueueBin(p: Props) {
               onSetHover={setHoverIdx}
               onInspectSleeve={(i, origin) => p.onInspect?.(i, origin)}
               onLaunch={p.onLaunch}
+              onReorder={p.onReorder}
               onDropTargets={p.onDropTargets}
             />
           </Canvas>

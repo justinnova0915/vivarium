@@ -1,4 +1,0 @@
-fix dropping into queue from library. queeu shoudl bug hte right wall and leave no margin. there should eb animation dropping it in, and when I drag somehting over the queue, it should go intot normall isntead of rendering under queue, I shoudl also reorder by dragging stuff around
-clicking anywhere in ONLY IN library should hide the queue if its open. 
-fix parsing (broken Music folder and deco*27deco*27deco*27deco*27 artist bug)
-disc pop in really fast when playing from libary inspect

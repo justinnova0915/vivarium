@@ -926,6 +926,27 @@ export default function App() {
     return () => removeEventListener("keydown", f);
   }, []);
 
+  useEffect(() => {
+    if (!tray || inspected) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (document.body.dataset.libDragging === "1") return;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (
+        target.closest(".tray") ||
+        target.closest(".lib-bar") ||
+        target.closest(".nav") ||
+        target.closest(".transport") ||
+        target.closest(".insp-overlay")
+      ) {
+        return;
+      }
+      setTray(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [tray, inspected]);
+
   const ang = (e: React.PointerEvent) => {
     const r = e.currentTarget.getBoundingClientRect();
     return Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2));

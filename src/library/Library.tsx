@@ -1,6 +1,7 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import type { ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import * as THREE from "three";
 import type { InspectOrigin } from "../Inspect";
 import { CrateSleeveMesh, NO_RAYCAST } from "../jacket3d";
@@ -38,13 +39,18 @@ type SleeveMotion = {
   peek: number;
 };
 
+type PortalDrag = {
+  release: LibraryRelease;
+  x: number;
+  y: number;
+  overQueue: boolean;
+};
+
 type DragState = {
   key: string | null;
   release: LibraryRelease | null;
   startX: number;
   startY: number;
-  worldX: number;
-  worldY: number;
   dragging: boolean;
   autoOpenedQueue: boolean;
 };
@@ -294,6 +300,8 @@ function ExpanseScene({
   hideInspected,
   queueOpen,
   inView,
+  draggedKey,
+  onPortalDrag,
   onToggleQueue,
   onDropToQueue,
   onSetHover,
@@ -309,6 +317,8 @@ function ExpanseScene({
   hideInspected: boolean;
   queueOpen: boolean;
   inView: boolean;
+  draggedKey: string | null;
+  onPortalDrag: (d: PortalDrag | null) => void;
   onToggleQueue: () => void;
   onDropToQueue?: (release: LibraryRelease) => void;
   onSetHover: (key: string | null) => void;
@@ -324,13 +334,12 @@ function ExpanseScene({
   const tiltRef = useRef<{ key: string | null; nx: number; ny: number }>({ key: null, nx: 0, ny: 0 });
   const enterClock = useRef(0);
   const prevInView = useRef(false);
+  const suppressClickRef = useRef(0);
   const dragRef = useRef<DragState>({
     key: null,
     release: null,
     startX: 0,
     startY: 0,
-    worldX: 0,
-    worldY: 0,
     dragging: false,
     autoOpenedQueue: false,
   });
@@ -365,19 +374,26 @@ function ExpanseScene({
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       const d = dragRef.current;
-      if (!d.key) return;
+      if (!d.key || !d.release) return;
       const dist = Math.hypot(e.clientX - d.startX, e.clientY - d.startY);
-      if (dist >= 6) d.dragging = true;
+      if (dist >= 6 && !d.dragging) {
+        d.dragging = true;
+        document.body.dataset.libDragging = "1";
+      }
 
       if (d.dragging) {
-        d.worldX = e.clientX - size.width / 2 + scrollRef.current.x;
-        d.worldY = size.height / 2 - e.clientY - scrollRef.current.y;
-
+        const overQueue = e.clientX >= size.width - 316;
         const nearRight = e.clientX >= size.width - 140;
         if (nearRight && !queueOpen && !d.autoOpenedQueue) {
           d.autoOpenedQueue = true;
           onToggleQueue();
         }
+        onPortalDrag({
+          release: d.release,
+          x: e.clientX,
+          y: e.clientY,
+          overQueue,
+        });
       }
     };
 
@@ -386,25 +402,40 @@ function ExpanseScene({
       if (!d.key) return;
       const wasDragging = d.dragging;
       const release = d.release;
-      const nearRight = e.clientX >= size.width - 160;
+      const overQueue = e.clientX >= size.width - 316;
 
-      if (wasDragging && nearRight && release && onDropToQueue) {
-        onDropToQueue(release);
+      if (wasDragging) {
+        suppressClickRef.current = performance.now();
+        document.body.dataset.libDragging = "0";
+        if (release) {
+          // Reset motion so the sleeve smoothly pops/rises back into its slot
+          const m = motionMap.current.get(release.key);
+          if (m) {
+            m.scale = 0.001;
+            m.z = -30;
+          }
+          landingRef.current.add(release.key);
+        }
+        if (overQueue && release && onDropToQueue) {
+          onDropToQueue(release);
+        }
       }
 
       d.key = null;
       d.release = null;
       d.dragging = false;
       d.autoOpenedQueue = false;
+      onPortalDrag(null);
     };
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     return () => {
+      document.body.dataset.libDragging = "0";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [size.width, size.height, scrollRef, queueOpen, onToggleQueue, onDropToQueue]);
+  }, [size.width, queueOpen, onToggleQueue, onDropToQueue, onPortalDrag]);
 
   const toWorld = useCallback(
     (slot: SleeveSlot) => ({
@@ -468,7 +499,6 @@ function ExpanseScene({
     const k = Math.min(1, dt * 11);
     const { nx: mx, ny: my } = mouseRef.current;
 
-    // Smooth damped scroll/pan interpolation
     const scrollK = 1 - Math.exp(-10 * dt);
     scrollRef.current.x += (targetScrollRef.current.x - scrollRef.current.x) * scrollK;
     scrollRef.current.y += (targetScrollRef.current.y - scrollRef.current.y) * scrollK;
@@ -522,36 +552,26 @@ function ExpanseScene({
         motionMap.current.set(release.key, m);
       }
 
-      const isDragging = dragRef.current.dragging && dragRef.current.key === release.key;
-      const targetX = isDragging ? dragRef.current.worldX : target.x;
-      const targetY = isDragging ? dragRef.current.worldY : target.y;
-
+      const isBeingDragged = draggedKey === release.key;
       const delay = Math.min(i, 12) * SLEEVE_STAGGER;
       const flyP = inView ? Math.min(1, Math.max(0, (tEnter - delay) / SLEEVE_FLY_DUR)) : 0;
       const flyK = easeOutCubic(flyP);
 
-      const isHov = hoveredKey === release.key && matched && !isDragging;
+      const isHov = hoveredKey === release.key && matched && !isBeingDragged;
       const baseZ = matched ? (isHov ? 32 : 10) : -60;
-      const goalZ = isDragging ? 48 : baseZ + (1 - flyK) * 180;
-      const goalY = isDragging ? targetY : targetY - (1 - flyK) * 180;
-      const goalScale = isDragging ? 1.06 : matched ? (isHov ? 1.04 : 1) * (0.2 + 0.8 * flyK) : 0.001;
-      const goalPeek = isHov || isDragging ? DISC_PEEK : 0;
+      const goalZ = baseZ + (1 - flyK) * 180;
+      const goalY = target.y - (1 - flyK) * 180;
+      const goalScale = matched ? (isHov ? 1.04 : 1) * (0.2 + 0.8 * flyK) : 0.001;
+      const goalPeek = isHov ? DISC_PEEK : 0;
 
       const tActive = isHov && tiltRef.current.key === release.key;
-      const goalRotX = isDragging
-        ? 0.08
-        : tActive
-          ? -tiltRef.current.ny * 0.14
-          : 0.03 + my * 0.055 + (1 - flyK) * 0.35;
-      const goalRotY = isDragging
-        ? -0.06
-        : tActive
-          ? tiltRef.current.nx * 0.14
-          : mx * 0.055;
+      const goalRotX = tActive
+        ? -tiltRef.current.ny * 0.14
+        : 0.03 + my * 0.055 + (1 - flyK) * 0.35;
+      const goalRotY = tActive ? tiltRef.current.nx * 0.14 : mx * 0.055;
 
-      const moveK = isDragging ? Math.min(1, dt * 22) : k;
-      m.x += (targetX - m.x) * moveK;
-      m.y += (goalY - m.y) * moveK;
+      m.x += (target.x - m.x) * k;
+      m.y += (goalY - m.y) * k;
       const isAway = hideInspected && inspectedKey === release.key;
       if (isAway) {
         landingRef.current.add(release.key);
@@ -568,7 +588,7 @@ function ExpanseScene({
 
       const grp = groupRefs.current.get(release.key);
       if (grp) {
-        grp.visible = !(hideInspected && inspectedKey === release.key) && m.scale > 0.02 && flyP > 0;
+        grp.visible = !isBeingDragged && !(hideInspected && inspectedKey === release.key) && m.scale > 0.02 && flyP > 0;
         grp.position.set(m.x, m.y, m.z);
         grp.rotation.set(m.rotX, m.rotY, 0);
         grp.scale.setScalar(m.scale);
@@ -633,7 +653,7 @@ function ExpanseScene({
           key={slot.release.key}
           slot={slot}
           hovered={hoveredKey === slot.release.key}
-          hidden={hideInspected && inspectedKey === slot.release.key}
+          hidden={draggedKey === slot.release.key || (hideInspected && inspectedKey === slot.release.key)}
           grooveTex={grooveTex}
           onGroupRef={(el) => groupRefs.current.set(slot.release.key, el)}
           onDiscRef={(el) => discRefs.current.set(slot.release.key, el)}
@@ -650,14 +670,12 @@ function ExpanseScene({
               release,
               startX: clientX,
               startY: clientY,
-              worldX: clientX - size.width / 2 + scrollRef.current.x,
-              worldY: size.height / 2 - clientY - scrollRef.current.y,
               dragging: false,
               autoOpenedQueue: false,
             };
           }}
           onClick={(s) => {
-            if (dragRef.current.dragging) return;
+            if (dragRef.current.dragging || performance.now() - suppressClickRef.current < 220) return;
             onInspect(s, measureOrigin(s.release.key));
           }}
         />
@@ -697,6 +715,7 @@ export default function Library({
   const [sort, setSort] = useState<SortKey>("artist");
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [panning, setPanning] = useState(false);
+  const [portalDrag, setPortalDrag] = useState<PortalDrag | null>(null);
   const [viewport, setViewport] = useState({
     w: typeof window !== "undefined" ? window.innerWidth : 1280,
     h: typeof window !== "undefined" ? window.innerHeight : 720,
@@ -791,7 +810,7 @@ export default function Library({
 
       <div
         className="lib-canvas"
-        style={{ cursor: panning ? "grabbing" : hoveredKey ? "grab" : "default" }}
+        style={{ cursor: panning || portalDrag ? "grabbing" : hoveredKey ? "grab" : "default" }}
         onMouseDown={(e) => {
           if (e.button === 1 && !inspectedKey) {
             e.preventDefault();
@@ -819,6 +838,8 @@ export default function Library({
             hideInspected={hideInspected}
             queueOpen={queueOpen}
             inView={inView}
+            draggedKey={portalDrag?.release.key ?? null}
+            onPortalDrag={setPortalDrag}
             onToggleQueue={onToggleQueue}
             onDropToQueue={onDropToQueue}
             onSetHover={setHoveredKey}
@@ -827,6 +848,42 @@ export default function Library({
           />
         </Canvas>
       </div>
+
+      {portalDrag &&
+        createPortal(
+          <div
+            style={{
+              position: "fixed",
+              left: portalDrag.x - 90,
+              top: portalDrag.y - 90,
+              width: 180,
+              height: 180,
+              zIndex: 90,
+              pointerEvents: "none",
+              background: "#dcdbd6",
+              border: portalDrag.overQueue ? "2px solid #ff4f1f" : "1px solid rgba(23,23,22,0.28)",
+              boxShadow: "12px 14px 28px rgba(23,23,22,0.28)",
+              transform: portalDrag.overQueue ? "scale(0.88) rotate(-2deg)" : "scale(1) rotate(-3deg)",
+              transition: "transform 0.12s ease, border-color 0.12s ease",
+              overflow: "hidden",
+              display: "grid",
+              placeItems: "center",
+            }}
+          >
+            {portalDrag.release.coverUrl ? (
+              <img
+                src={portalDrag.release.coverUrl}
+                alt=""
+                style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+              />
+            ) : (
+              <span style={{ fontSize: 11, fontWeight: 700, padding: 12, textAlign: "center" }}>
+                {portalDrag.release.title}
+              </span>
+            )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
