@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useReducer, useRef } from "react";
 import type { Spin } from "./Scene";
+import StereoMeters from "./Meters";
 
 export type AudioGraph = {
   ctx: AudioContext;
@@ -27,13 +28,12 @@ export function Instruments(p: {
   h: number;
   s: number;
 }) {
-  const { audio, graph, spin, bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur, onSeekReleaseFrac, R, w, h, s } = p;
+  const { audio, graph, bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur, onSeekReleaseFrac, R, w, h, s } = p;
   const [, tick] = useReducer((x: number) => x + 1, 0);
   const meter = useRef<HTMLCanvasElement>(null);
   const phase = useRef<HTMLCanvasElement>(null);
   const scope = useRef<HTMLCanvasElement>(null);
   const lv = useRef<number[]>(Array(16).fill(0));
-  const peak = useRef(-90);
   const sRef = useRef(s);
   sRef.current = s;
 
@@ -126,14 +126,11 @@ export function Instruments(p: {
       sg.stroke();
       sg.strokeStyle = "#171716";
       sg.beginPath();
-      let pk = 0;
       for (let x = 0; x < 240; x++) {
         const v = an ? (t[Math.floor((x / 240) * t.length)] - 128) / 128 : 0;
-        pk = Math.max(pk, Math.abs(v));
         sg.lineTo(x, 32 - v * 30);
       }
       sg.stroke();
-      peak.current = Math.max(pk > 0.0001 ? 20 * Math.log10(pk) : -90, peak.current - 0.6);
       tick();
       raf = requestAnimationFrame(loop);
     };
@@ -159,14 +156,6 @@ export function Instruments(p: {
     const f = (((a / (2 * Math.PI)) % 1) + 1) % 1;
     onSeekReleaseFrac(f);
   };
-
-  const sr = graph.current?.ctx.sampleRate;
-  const row = (k: string, v: string, u?: string) => (
-    <div key={k}>
-      <dt>{k}</dt>
-      <dd>{v}{u && <small>{u}</small>}</dd>
-    </div>
-  );
 
   return (
     <>
@@ -203,13 +192,7 @@ export function Instruments(p: {
           onPointerMove={(e) => e.buttons && seek(e)}
         />
       </svg>
-      <dl className="read">
-        {row("Speed", ((spin.current.speed * 30) / Math.PI).toFixed(1), "rpm")}
-        {row("Rate", sr ? (sr / 1000).toFixed(1) : "-", sr ? "kHz" : "")}
-        {row("Elapsed", fmt(el))}
-        {row("Remaining", fmt(Math.max(0, dur - el)))}
-        {row("Peak", peak.current > -89 ? peak.current.toFixed(1) : "-inf", "dB")}
-      </dl>
+      <StereoMeters graph={graph} s={s} />
       <div className="meters"><canvas ref={meter} style={{ width: 112, height: 168 }} /><span>Spectrum</span></div>
       <div className="phase"><canvas ref={phase} style={{ width: 112, height: 112 }} /><span>Phase (L/R)</span></div>
       <div className="scope"><canvas ref={scope} style={{ width: 240, height: 64 }} /><span>Waveform</span></div>

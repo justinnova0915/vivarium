@@ -1,0 +1,166 @@
+.lyrics-wrap {
+  position: absolute;
+  left: 36px;
+  top: 190px;
+  bottom: 420px;
+  width: min(380px, 26vw);
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: auto;
+  user-select: none;
+  overflow: hidden;
+}
+
+.lyrics-hidden {
+  gap: 0;
+  justify-content: flex-start;
+}
+
+.lyrics-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 16px;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+.lyrics-wrap:hover .lyrics-tools,
+.lyrics-hidden .lyrics-ctrl {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.lyrics-ctrl {
+  background: none;
+  border: none;
+  padding: 0;
+  font: 500 11px/1.2 "JetBrains Mono", ui-monospace, monospace;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #8c8a82;
+  cursor: pointer;
+}
+
+.lyrics-ctrl:hover {
+  color: #111;
+}
+
+.lyrics-offset {
+  font: 500 11px/1.2 "JetBrains Mono", ui-monospace, monospace;
+  color: #ff4f1f;
+}
+
+.lyrics-status,
+.lyrics-source {
+  font: 500 10px/1.2 "JetBrains Mono", ui-monospace, monospace;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #9a9890;
+}
+
+.lyrics-source {
+  margin-left: auto;
+  opacity: 0.65;
+}
+
+.lyrics-window {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 16%,
+    #000 84%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 16%,
+    #000 84%,
+    transparent 100%
+  );
+}
+
+.lyric-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  transform: translateX(0);
+  transition:
+    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lyric-slot:hover {
+  opacity: 0.9 !important;
+}
+
+.lyric-slot.active {
+  transform: translateX(10px);
+}
+
+.lyric-tick {
+  width: 3px;
+  height: 18px;
+  background: #ff4f1f;
+  transform: scaleY(0);
+  transform-origin: center;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  flex-shrink: 0;
+}
+
+.lyric-slot.active .lyric-tick {
+  transform: scaleY(1);
+}
+
+.lyric-mask {
+  overflow: hidden;
+  display: block;
+}
+
+.lyric-text {
+  display: block;
+  font-size: 16px;
+  line-height: 1.45;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  color: #6f6d66;
+  transform: translateY(0);
+  transition:
+    color 220ms ease,
+    font-size 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    letter-spacing 220ms ease,
+    transform 340ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.lyric-slot.active .lyric-text {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #111111;
+  animation: lyric-shutter-in 320ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.lyric-slot.past .lyric-text {
+  color: #9a9890;
+}
+
+@keyframes lyric-shutter-in {
+  from {
+    transform: translateY(65%);
+    opacity: 0.25;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}

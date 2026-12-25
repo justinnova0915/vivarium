@@ -22,6 +22,7 @@ import Press from "./press/Press";
 import { usePress } from "./press/usePress";
 import type { PressState } from "./press/usePress";
 import { addFolder, AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, loadLibrary, pickFolder } from "./tauri";
+import Lyrics from "./Lyrics";
 import type { RawTrack } from "./tauri";
 import "./App.css";
 
@@ -1124,7 +1125,14 @@ export default function App() {
               </div>
             )}
           </div>
-
+          <Lyrics
+            audio={audio}
+            path={cur?.path}
+            artist={ci?.artist}
+            title={ci?.title}
+            album={cur?.album}
+            duration={cur?.duration}
+          />
           <nav className="nav">
             <Button onClick={loadFolder}>Load folder</Button>
             <Button activeDot={tray} onClick={() => setTray((t) => !t)}>Queue</Button>

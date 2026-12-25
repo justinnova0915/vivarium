@@ -1,5 +1,6 @@
 mod core;
 mod library;
+mod lyrics;
 mod press;
 
 use std::{path::PathBuf, sync::Mutex};
@@ -10,6 +11,12 @@ struct Allowed(Mutex<Vec<PathBuf>>);
 
 fn cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let d = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("art");
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    Ok(d)
+}
+
+fn lyrics_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let d = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("lyrics");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(d)
 }
@@ -154,6 +161,29 @@ fn import_art(app: AppHandle, src: String) -> Result<String, String> {
     core::import_art(&PathBuf::from(src), &cache_dir(&app)?)
 }
 
+#[tauri::command]
+async fn get_lyrics(
+    app: AppHandle,
+    path: String,
+    artist: String,
+    title: String,
+    album: String,
+    duration: f64,
+    force_refresh: bool,
+) -> Result<lyrics::LyricsResult, String> {
+    let cache = lyrics_cache_dir(&app)?;
+    Ok(lyrics::get_lyrics(
+        &PathBuf::from(path),
+        &artist,
+        &title,
+        &album,
+        duration,
+        &cache,
+        force_refresh,
+    )
+    .await)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -168,6 +198,7 @@ pub fn run() {
             read_file,
             fetch_art,
             import_art,
+            get_lyrics,
             press::press_start
         ])
         .run(tauri::generate_context!())
