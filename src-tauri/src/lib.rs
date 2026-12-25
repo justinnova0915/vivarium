@@ -1,5 +1,6 @@
 mod core;
 mod library;
+mod press;
 
 use std::{path::PathBuf, sync::Mutex};
 use tauri::{ipc::Response, AppHandle, Manager, State};
@@ -27,10 +28,30 @@ fn sync_allowed(allowed: &State<'_, Allowed>, store: &library::LibraryStore) {
     }
 }
 
+fn folder_prefix(dir: &std::path::Path) -> String {
+    let target = library::norm_key(dir);
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    if target.ends_with(sep) {
+        target
+    } else {
+        format!("{target}{sep}")
+    }
+}
+
+/// Drops any tracked files that no longer exist on disk.
+fn prune_missing(store: &mut library::LibraryStore) -> bool {
+    let before = store.tracks.len();
+    store.tracks.retain(|_, t| std::path::Path::new(&t.path).exists());
+    store.tracks.len() != before
+}
+
 #[tauri::command]
 fn load_library(app: AppHandle, allowed: State<'_, Allowed>) -> Result<Vec<core::TrackInfo>, String> {
     let file = library_file(&app)?;
-    let store = library::load(&file);
+    let mut store = library::load(&file);
+    if prune_missing(&mut store) {
+        let _ = library::save(&file, &store);
+    }
     sync_allowed(&allowed, &store);
     Ok(library::sorted_tracks(&store))
 }
@@ -48,11 +69,19 @@ async fn add_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -
         .await
         .map_err(|e| e.to_string())?;
 
+    // Remove stale entries that used to live under this folder before inserting the fresh scan.
+    let prefix = folder_prefix(std::path::Path::new(&path));
+    store.tracks.retain(|_, t| {
+        let tk = library::norm_key(std::path::Path::new(&t.path));
+        !tk.starts_with(&prefix)
+    });
+
     for t in scanned {
         let key = library::norm_key(std::path::Path::new(&t.path));
         store.tracks.insert(key, t);
     }
 
+    prune_missing(&mut store);
     library::save(&file, &store)?;
     sync_allowed(&allowed, &store);
     Ok(library::sorted_tracks(&store))
@@ -62,13 +91,12 @@ async fn add_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -
 fn remove_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Result<Vec<core::TrackInfo>, String> {
     let file = library_file(&app)?;
     let target = library::norm_key(std::path::Path::new(&path));
+    let prefix = folder_prefix(std::path::Path::new(&path));
     let mut store = library::load(&file);
 
     store.folders.retain(|f| library::norm_key(std::path::Path::new(f)) != target);
     store.tracks.retain(|_, t| {
         let tk = library::norm_key(std::path::Path::new(&t.path));
-        let sep = if cfg!(windows) { '\\' } else { '/' };
-        let prefix = if target.ends_with(sep) { target.clone() } else { format!("{target}{sep}") };
         tk != target && !tk.starts_with(&prefix)
     });
 
@@ -82,7 +110,7 @@ async fn scan_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) 
     add_folder(app, allowed, path).await
 }
 
-/// Raw bytes for audio / images. Only files under a scanned folder or the art cache.
+/// Raw bytes for audio / images. Only files under a scanned folder, the art cache, or Music/Vivarium.
 #[tauri::command]
 fn read_file(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Result<Response, String> {
     let p = PathBuf::from(&path).canonicalize().map_err(|e| e.to_string())?;
@@ -96,6 +124,17 @@ fn read_file(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Resul
     if !ok {
         if let Ok(c) = cache_dir(&app).and_then(|c| c.canonicalize().map_err(|e| e.to_string())) {
             ok = p.starts_with(c);
+        }
+    }
+    if !ok {
+        if let Ok(v) = app
+            .path()
+            .audio_dir()
+            .map_err(|e| e.to_string())
+            .map(|d| d.join("Vivarium"))
+            .and_then(|d| d.canonicalize().map_err(|e| e.to_string()))
+        {
+            ok = p.starts_with(v);
         }
     }
     if !ok {
@@ -128,7 +167,8 @@ pub fn run() {
             scan_folder,
             read_file,
             fetch_art,
-            import_art
+            import_art,
+            press::press_start
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -8,7 +8,7 @@ export function parseName(raw: string): Parsed {
   let feat = "";
   let s = raw.replace(/_/g, " ").replace(/\s+/g, " ").trim();
 
-  // bracketed groups: drop junk like (Official Video), pull out (feat. X)
+  // drop junk like (Official Video), pull out (feat. X)
   s = s.replace(/[(\[（【「『]([^)\]）】」』]*)[)\]）】」』]/g, (m, inner: string) => {
     const t = inner.trim();
     if (JUNK.test(t)) return " ";

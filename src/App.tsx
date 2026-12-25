@@ -18,6 +18,9 @@ import { fmt, Instruments } from "./Instruments";
 import type { AudioGraph } from "./Instruments";
 import { prefersReducedMotion } from "./media";
 import { parseName } from "./parse";
+import Press from "./press/Press";
+import { usePress } from "./press/usePress";
+import type { PressState } from "./press/usePress";
 import { addFolder, AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, loadLibrary, pickFolder } from "./tauri";
 import type { RawTrack } from "./tauri";
 import "./App.css";
@@ -54,6 +57,19 @@ const ENTER_LISTEN_MS = 850; // turntable settles into center first
 const SETTLE_LISTEN_MS = 700; // HUD modules lock in sequentially after settling
 const releaseId = (a: AlbumGroup) => `rel:${a.name}:${a.tracks[0]?.key ?? ""}`;
 
+function toTracks(raws: RawTrack[]): Track[] {
+  const rs = [...raws].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+  return rs.map((r, i) => {
+    const p = parseName(r.title || r.file_name);
+    const ext = (r.path.split(".").pop() || "").toLowerCase();
+    return {
+      id: `${i}:${r.path}`, key: r.path, path: r.path, mime: AUDIO_MIME[ext] ?? "audio/mpeg", folder: r.folder,
+      title: p.title, artist: r.artist || p.artist, feat: p.feat, album: r.album || "", art: r.art,
+      duration: r.duration || 0,
+    };
+  });
+}
+
 export default function App() {
   const [lib, setLib] = useState<Track[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -82,6 +98,10 @@ export default function App() {
   const [sourceHidden, setSourceHidden] = useState(false);
   const [exitHiddenKey, setExitHiddenKey] = useState<string | null>(null);
   const [extractReq, setExtractReq] = useState<ExtractRequest | null>(null);
+  const [pressOpen, setPressOpen] = useState(false);
+  const press = usePress();
+  const pressOpenRef = useRef(false);
+  pressOpenRef.current = pressOpen;
 
   const audio = useMemo(() => new Audio(), []);
   const graph = useRef<AudioGraph | null>(null);
@@ -563,13 +583,24 @@ export default function App() {
     if (view !== "library") return;
     let dead = false;
     (async () => {
+      const localJobs: Promise<void>[] = [];
+      const needOnline: Track[] = [];
       for (const a of albums) {
-        if (dead) return;
         const t = a.tracks[0];
-        if (t && !artsRef.current[t.key]) {
-          await ensureArt(t, true);
-          await new Promise((r) => setTimeout(r, 300));
+        if (!t || artsRef.current[t.key]) continue;
+        const p = metaRef.current[t.key]?.art ?? t.art ?? null;
+        if (p) {
+          localJobs.push(ensureArt(t, false));
+        } else if (!triedOnline.current.has(t.key)) {
+          needOnline.push(t);
         }
+      }
+      await Promise.all(localJobs);
+
+      for (const t of needOnline) {
+        if (dead) return;
+        await ensureArt(t, true);
+        await new Promise((r) => setTimeout(r, 300));
       }
     })();
     return () => { dead = true; };
@@ -600,16 +631,7 @@ export default function App() {
   };
 
   const ingest = (raws: RawTrack[], autoPlay = true) => {
-    const rs = [...raws].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-    const tracks: Track[] = rs.map((r, i) => {
-      const p = parseName(r.title || r.file_name);
-      const ext = (r.path.split(".").pop() || "").toLowerCase();
-      return {
-        id: `${i}:${r.path}`, key: r.path, path: r.path, mime: AUDIO_MIME[ext] ?? "audio/mpeg", folder: r.folder,
-        title: p.title, artist: r.artist || p.artist, feat: p.feat, album: r.album || "", art: r.art,
-        duration: r.duration || 0,
-      };
-    });
+    const tracks = toTracks(raws);
     if (!tracks.length) {
       if (autoPlay) setNote("No audio files found in that folder.");
       return;
@@ -658,6 +680,22 @@ export default function App() {
     });
     e.target.value = "";
     ingest(raws);
+  };
+
+  const filePressed = async (done: PressState) => {
+    try {
+      for (const f of done.files) {
+        if (f.thumb) saveMeta(f.path, { art: await importArt(f.thumb) });
+      }
+    } catch {
+      setNote("Saved, but couldn't set the cover art.");
+    }
+    try {
+      await addFolder(done.dir);
+      setLib(toTracks(await loadLibrary()));
+    } catch (err) {
+      setNote(`Saved, but the library didn't refresh: ${String(err)}`);
+    }
   };
 
   const reorder = (from: number, to: number) => {
@@ -852,7 +890,6 @@ export default function App() {
     if (!inspected) return;
     if (inspected.source === "library") {
       if (!inspectedAlbum) return;
-      // Keep the sleeve hidden while the library slides away; it resets when returning to library
       setExitHiddenKey(inspectedAlbum.name);
       setInspected(null);
       setInspectPhase("closed");
@@ -914,6 +951,7 @@ export default function App() {
 
   keys.current = (e) => {
     if ((e.target as HTMLElement).tagName === "INPUT") return;
+    if (pressOpenRef.current && (e.key === "q" || e.key === "l")) return;
     if (e.code === "Space") { e.preventDefault(); toggle(); }
     else if (e.code === "ArrowRight") e.shiftKey ? next() : (audio.currentTime += 5);
     else if (e.code === "ArrowLeft") e.shiftKey ? prev() : (audio.currentTime -= 5);
@@ -1037,7 +1075,6 @@ export default function App() {
       >
         <Scene
           active={!hideListen && !bgPaused}
-          // stays "away" while hidden, so the return always starts from off screen
           away={!prefersReducedMotion() && (phase === "exit-listen" || hideListen)}
           hudRef={hudRef}
           spin={spin}
@@ -1053,7 +1090,6 @@ export default function App() {
         <div className="listen-hud" ref={hudRef}>
           <div className="lines" />
           <div className="frame" />
-          <div className="stamp">Vivarium / DD-01 / 33.3 RPM</div>
 
           <div className="title">
             <Flap text={curItem ? `${String(safeTrackIdx + 1).padStart(2, "0")}/${String(curItem.tracks.length).padStart(2, "0")}` : "--/--"} />
@@ -1138,7 +1174,8 @@ export default function App() {
         className={
           "pane library" +
           (phase === "enter-library" || phase === "library" ? " in" : "") +
-          (phase === "exit-library" ? " out" : "")
+          (phase === "exit-library" ? " out" : "") +
+          (pressOpen ? " aside" : "")
         }
         style={{ display: hideLibrary ? "none" : undefined }}
       >
@@ -1156,12 +1193,31 @@ export default function App() {
             if (full) addAlbum(full);
           }}
           onClose={() => goToView("listen")}
+          pressLabel={
+            press.state.stage === "pressing" ? `Press ${Math.floor(press.state.progress * 100)}%`
+              : press.state.stage === "ready" ? "Press ready"
+              : press.state.stage === "error" ? "Press failed"
+              : "Press"
+          }
+          onOpenPress={() => {
+            setTray(false);
+            setPressOpen(true);
+          }}
           onInspect={(rel, origin) => {
             const full = albums.find((a) => a.name === rel.key);
             if (full) openInspectAlbum(full, origin);
           }}
         />
       </div>
+
+      <Press
+        open={pressOpen}
+        state={press.state}
+        onStart={press.start}
+        onReset={press.reset}
+        onFiled={filePressed}
+        onClose={() => setPressOpen(false)}
+      />
 
       <QueueBin
         open={tray}

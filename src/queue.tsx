@@ -1382,7 +1382,6 @@ function CrateScene(p: {
       const t = items[i];
       let s = map.get(t.id) as SleeveAnim | undefined;
       if (!s) {
-        // Drop-in animation for newly queued sleeves
         s = { pos: origin - i * STEP_V + 110, rotX: 0, tz: 90, discPeek: 0 };
         map.set(t.id, s);
       }
@@ -1413,7 +1412,6 @@ function CrateScene(p: {
         const sep = minSepV(prevRot, s.rotX);
         nextPos = Math.min(basePos, prevPos - sep);
       }
-      // Smoothly slide sleeves into their new reordered slot
       s.pos += (nextPos - s.pos) * Math.min(1, dt * 16);
 
       const isExtractingThis = ex && exIdx === i;

@@ -23,7 +23,6 @@ const GRID_TILES = 16;
 const CAM_FOV = 28;
 const CAM_SWAY = 0.25;
 
-// Staggered entrance timings (seconds)
 const SLEEVE_STAGGER = 0.055;
 const SLEEVE_FLY_DUR = 0.55;
 const GRID_FADE_START = 0.42;
@@ -408,7 +407,6 @@ function ExpanseScene({
         suppressClickRef.current = performance.now();
         document.body.dataset.libDragging = "0";
         if (release) {
-          // Reset motion so the sleeve smoothly pops/rises back into its slot
           const m = motionMap.current.get(release.key);
           if (m) {
             m.scale = 0.001;
@@ -695,6 +693,8 @@ export interface LibraryProps {
   onToggleQueue: () => void;
   onDropToQueue?: (release: LibraryRelease) => void;
   onClose: () => void;
+  pressLabel: string;
+  onOpenPress: () => void;
   onInspect: (release: LibraryRelease, origin?: InspectOrigin) => void;
 }
 
@@ -709,6 +709,8 @@ export default function Library({
   onToggleQueue,
   onDropToQueue,
   onClose,
+  pressLabel,
+  onOpenPress,
   onInspect,
 }: LibraryProps) {
   const [query, setQuery] = useState("");
@@ -806,6 +808,8 @@ export default function Library({
         queueOpen={queueOpen}
         onToggleQueue={onToggleQueue}
         onClose={onClose}
+        pressLabel={pressLabel}
+        onOpenPress={onOpenPress}
       />
 
       <div

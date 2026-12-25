@@ -1,0 +1,41 @@
+/* Sits to the right of the library and slides in sideways */
+.pane.press {
+  z-index: 4;
+  transform: translateX(100%);
+  visibility: hidden;
+  transition: transform 0.65s cubic-bezier(0.65, 0, 0.35, 1), visibility 0s 0.65s;
+}
+.pane.press.in {
+  transform: translateX(0);
+  visibility: visible;
+  transition: transform 0.65s cubic-bezier(0.65, 0, 0.35, 1);
+}
+.pane.library.in { transition: transform 0.65s cubic-bezier(0.65, 0, 0.35, 1), opacity 0.3s ease; }
+.pane.library.aside { transform: translateX(-100%); pointer-events: none; }
+
+.press > .lines,
+.press > .frame,
+.press > .stamp,
+
+.press-entry {
+  position: absolute;
+  left: 50%;
+  bottom: 56px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  width: min(520px, 80vw);
+}
+.press-input {
+  flex: 1;
+  height: 44px;
+  padding: 0 12px;
+  border: 0;
+  background: var(--well);
+  box-shadow: 1px 1px 0 #b5b4ae, 2px 2px 0 #b5b4ae;
+}
+.press-input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pane.press, .pane.press.in, .pane.library.in { transition-duration: 0.01s; }
+}

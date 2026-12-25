@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
-// Matches Scene.tsx / queue.tsx directionalLight (Three.js Y-up coords relative to viewport center)
 const LIGHT = { x: -300, y: 400, z: 300 };
-const KEY_H = 1.2; // keycap height above the z=0 faceplate
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: "default" | "go";
@@ -37,7 +35,6 @@ export function Button({
 		const ly = window.innerHeight / 2 - LIGHT.y;
 
 		const dx = bx - lx;
-		// Bias Y slightly down so top-row buttons never flatten to a 0px bottom edge
 		const dy = by - ly + 260;
 		const len = Math.hypot(dx, dy) || 1;
 

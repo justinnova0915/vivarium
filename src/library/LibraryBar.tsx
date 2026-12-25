@@ -19,6 +19,8 @@ export interface LibraryBarProps {
   queueOpen: boolean;
   onToggleQueue: () => void;
   onClose: () => void;
+  pressLabel: string;
+  onOpenPress: () => void;
 }
 
 export function LibraryBar({
@@ -32,6 +34,8 @@ export function LibraryBar({
   queueOpen,
   onToggleQueue,
   onClose,
+  pressLabel,
+  onOpenPress,
 }: LibraryBarProps) {
   return (
     <header className="lib-bar">
@@ -65,9 +69,10 @@ export function LibraryBar({
 
       <div className="lib-actions">
         <Button activeDot={queueOpen} onClick={onToggleQueue}>
-          {queueCount > 0 ? `Queue ${queueCount}` : "Queue"}
+          {"Queue"}
         </Button>
         <Button onClick={onClose}>Deck</Button>
+        <Button onClick={onOpenPress}>{pressLabel}</Button>
       </div>
     </header>
   );

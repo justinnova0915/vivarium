@@ -18,7 +18,6 @@ export const AUDIO_MIME: Record<string, string> = {
 };
 export const imageMime = (p: string) => (/\.png$/i.test(p) ? "image/png" : /\.webp$/i.test(p) ? "image/webp" : "image/jpeg");
 
-// files picked through the browser fallback live here, keyed by their fake path
 export const browserFiles = new Map<string, File>();
 
 export const pickFolder = async () => (await open({ directory: true })) as string | null;

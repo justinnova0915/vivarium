@@ -368,7 +368,6 @@ export default function Library(p: Props) {
         </div>
         <div className="lib-meta">
           <span>{albums.length} album{albums.length === 1 ? "" : "s"} · {totalLibTracks} track{totalLibTracks === 1 ? "" : "s"}</span>
-          <small>Vivarium / LIB-01</small>
         </div>
       </header>
 

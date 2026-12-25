@@ -110,9 +110,6 @@ function CameraRig({ away = false, hudRef }: { away?: boolean; hudRef?: React.Re
     }
 
     const p = prog.current;
-    // Timeline inside 0..1:
-    // 0.00 -> 0.62: tilt into perspective and zoom out together
-    // 0.62 -> 1.00: slide off top
     const tiltK = easeInOutCubic(Math.min(1, p / 0.62));
     const zoomK = tiltK;
     const slideK = easeInOutCubic(Math.min(1, Math.max(0, (p - 0.62) / 0.38)));
@@ -128,14 +125,12 @@ function CameraRig({ away = false, hudRef }: { away?: boolean; hudRef?: React.Re
     persp.fov = fov;
     persp.near = Math.max(1, z * 0.1);
     persp.far = z + 4000;
-    // Orbit around the deck's center so it tilts in place, then slide along the camera's own up axis
     const tilt = THREE.MathUtils.degToRad(tiltDeg);
     persp.position.set(0, -Math.sin(tilt) * z, Math.cos(tilt) * z);
     persp.rotation.set(tilt, 0, 0);
     persp.translateY((-slidePx * z) / baseZ);
     persp.updateProjectionMatrix();
 
-    // Sync the 2D HUD overlay to the exact same tilt, zoom-out, and slide-up
     const el = hudRef?.current;
     if (el) {
       const uiPersp = Math.min(40000, baseZ);
@@ -153,7 +148,6 @@ function CameraRig({ away = false, hudRef }: { away?: boolean; hudRef?: React.Re
 function Faceplate({ R }: { R: number }) {
   const { size } = useThree();
   const face = useMemo(() => {
-    // Much larger than the window, so it stays under the view while the deck tilts and slides
     const w = size.width * 3;
     const h = size.height * 3;
     const s = new THREE.Shape();

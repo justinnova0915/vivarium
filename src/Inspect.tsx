@@ -1245,12 +1245,9 @@ function InspectScene(p: {
       const f = fl.from;
       const to = fl.to;
 
-      // Stage 1: buttons, text, and top close button physically slide off
       const uiSlideP = Math.min(1, t / 0.36);
-      // Stage 2: backdrop scrim fades out
       const scrimFadeP = Math.max(0, Math.min(1, (t - 0.16) / 0.44));
       const scrimA = 1 - easeOutCubic(scrimFadeP);
-      // Stage 3: vinyl slides out the right-side opening while the sleeve drops completely off-screen
       const discP = Math.max(0, Math.min(1, (t - 0.22) / 0.78));
       const discE = easeInOutCubic(discP);
       const orientE = easeOutCubic(Math.min(1, t / 0.32));
@@ -1263,7 +1260,6 @@ function InspectScene(p: {
       a.scale = f.scale + (to.scale - f.scale) * orientE;
       a.rotX = f.rotX + (to.rotX - f.rotX) * orientE;
       a.rotY = f.rotY + (to.rotY - f.rotY) * orientE;
-      // Slide disc cleanly out the right side (+X), keeping Y at 0
       a.slide = f.slide + Math.pow(discE, 1.5) * 780;
       a.discY = 0;
       a.discAngle += dt * (2.5 + discE * 12);

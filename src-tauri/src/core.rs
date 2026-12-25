@@ -1,4 +1,3 @@
-// Tauri-free logic: folder scan, tag + cover reading, online cover lookup.
 use image::{imageops, DynamicImage, ImageFormat, RgbImage};
 use lofty::{file::{AudioFile, TaggedFileExt}, picture::PictureType, probe::Probe, tag::Accessor};
 use serde::{Deserialize, Serialize};
@@ -16,9 +15,7 @@ pub struct TrackInfo {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
-    /// cached path of usable embedded art
     pub art: Option<String>,
-    /// embedded art exists but is too small, portrait-oriented, or unreadable
     pub bad_art: bool,
     pub duration: f64,
 }
@@ -52,10 +49,6 @@ fn save_art(cache: &Path, data: &[u8]) -> Option<String> {
     }
     Some(p.to_string_lossy().into_owned())
 }
-
-/// Average per-channel deviation from the mean for a sampled vertical band.
-/// Low values indicate a nearly solid/flat colour, allowing the band to be
-/// safely discarded without cutting into detailed artwork.
 fn band_flatness(img: &RgbImage, x0: u32, x1: u32) -> f64 {
     const GRID_X: u32 = 24;
     const GRID_Y: u32 = 24;
@@ -88,17 +81,12 @@ fn band_flatness(img: &RgbImage, x0: u32, x1: u32) -> f64 {
         .sum();
     deviation / count
 }
-
-/// A landscape image is treated as a centred-square thumbnail only when BOTH
-/// outer bands are independently close to a flat colour. Detailed side art,
-/// gradients, borders, and overlays therefore prevent automatic cropping.
 fn safe_center_square_crop(img: &RgbImage) -> bool {
     let (width, height) = img.dimensions();
     if height < 300 || (width as f64) / (height as f64) < 1.4 {
         return false;
     }
     let side = (width - height) / 2;
-    // Require a meaningful band on each side; avoid borderline crops.
     if side < (height / 12).max(12) {
         return false;
     }
@@ -106,13 +94,7 @@ fn safe_center_square_crop(img: &RgbImage) -> bool {
     band_flatness(img, 0, side) <= MAX_FLATNESS
         && band_flatness(img, width - side, width) <= MAX_FLATNESS
 }
-
-/// Saves embedded artwork, cropping a centred square only when the left and
-/// right bands are demonstrably flat-colour padding. Otherwise the original
-/// image is preserved.
 fn save_embedded_art(cache: &Path, data: &[u8]) -> Option<String> {
-    // If the decoder does not support an otherwise recognisable embedded image,
-    // preserve the original bytes rather than losing artwork.
     let Ok(decoded) = image::load_from_memory(data) else {
         return save_art(cache, data);
     };
@@ -157,8 +139,6 @@ fn read_track(p: &Path, cache: &Path) -> TrackInfo {
                         if ratio < 0.7 || sz.width < 300 || sz.height < 300 {
                             t.bad_art = true;
                         } else {
-                            // Wide images are no longer rejected outright. Crop only
-                            // when both side bands pass the flat-colour safety check.
                             t.art = save_embedded_art(cache, pic.data());
                             t.bad_art = t.art.is_none();
                         }
@@ -185,8 +165,6 @@ pub fn scan(root: &Path, cache: &Path) -> Vec<TrackInfo> {
     v.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
     v
 }
-
-// ---------- online cover lookup ----------
 fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
@@ -246,9 +224,6 @@ async fn musicbrainz(c: &reqwest::Client, artist: &str, release: &str) -> Vec<St
         })
         .unwrap_or_default()
 }
-
-/// Finds cover art online. `attempt` is the candidate index to start from
-/// (0 first time; previous index + 1 for "wrong art, try again").
 pub async fn fetch_art(artist: &str, title: &str, album: &str, attempt: usize, cache: &Path) -> Option<Found> {
     let key = format!("{}|{}|{}", norm(artist), norm(title), attempt);
     let stem = hex(key.as_bytes());
@@ -305,7 +280,6 @@ mod artwork_crop_tests {
     #[test]
     fn crops_when_both_side_bands_are_flat() {
         let mut img = RgbImage::from_pixel(640, 360, Rgb([28, 55, 58]));
-        // Add detailed variation only inside the centred 360x360 square.
         for y in 0..360 {
             for x in 140..500 {
                 let v = ((x * 3 + y * 5) % 220) as u8;
