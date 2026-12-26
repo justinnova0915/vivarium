@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { listen } from "@tauri-apps/api/event";
 import Scene, { platterRadius } from "./scene/Scene";
 import type { Spin } from "./scene/Scene";
 import QueueBin from "./queue/queue";
@@ -117,7 +118,7 @@ export default function App() {
   const [exitHiddenKey, setExitHiddenKey] = useState<string | null>(null);
   const [extractReq, setExtractReq] = useState<ExtractRequest | null>(null);
   const [pressOpen, setPressOpen] = useState(false);
-  const libPausedForPress = IS_LINUX && pressOpen;
+  const libPausedForPress = pressOpen;
   const press = usePress();
   const pressOpenRef = useRef(false);
   pressOpenRef.current = pressOpen;
@@ -316,6 +317,18 @@ export default function App() {
         if (raws.length) ingest(raws, false);
       })
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let un: (() => void) | undefined;
+    listen("library-changed", () => {
+      loadLibrary()
+        .then((raws) => setLib(toTracks(raws)))
+        .catch(() => {});
+    })
+      .then((u) => { un = u; })
+      .catch(() => {});
+    return () => un?.();
   }, []);
 
   const loadAudioFile = async (t: Track, seekSec: number | null = null) => {
@@ -1355,12 +1368,12 @@ export default function App() {
         }
         style={{ display: hideLibrary ? "none" : undefined }}
       >
-        {(!IS_LINUX || !hideLibrary) && (
+        {(!hideLibrary) && (
           <NewLibrary
             releases={libraryReleases}
             queueOpen={tray}
             inView={phase === "enter-library" || phase === "library" || phase === "exit-library"}
-            paused={IS_LINUX && libPausedForPress}
+            paused={libPausedForPress}
             inspectedKey={inspected?.source === "library" ? inspected.albumName : exitHiddenKey}
             hideInspected={sourceHidden || Boolean(exitHiddenKey)}
             originGetterRef={albumOriginGetterRef}

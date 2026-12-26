@@ -1,4 +1,4 @@
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::Serialize;
 use std::f32::consts::PI;
@@ -159,8 +159,8 @@ impl<S: Source<Item = f32>> Iterator for MeterSource<S> {
 }
 
 impl<S: Source<Item = f32>> Source for MeterSource<S> {
-    fn current_frame_len(&self) -> Option<usize> {
-        self.inner.current_frame_len()
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
     }
     fn channels(&self) -> u16 {
         self.inner.channels()
@@ -174,6 +174,18 @@ impl<S: Source<Item = f32>> Source for MeterSource<S> {
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         self.inner.try_seek(pos)
     }
+}
+
+fn open_decoder(path: &str) -> Option<Decoder<BufReader<File>>> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok().map(|m| m.len());
+    let mut builder = Decoder::builder()
+        .with_data(BufReader::new(file))
+        .with_seekable(true);
+    if let Some(len) = len {
+        builder = builder.with_byte_len(len);
+    }
+    builder.build().ok()
 }
 
 fn build_blackman_window() -> [f32; FFT_SIZE] {
@@ -302,11 +314,14 @@ impl AudioPlayer {
         let window = build_blackman_window();
 
         thread::spawn(move || {
-            let Ok((_stream, handle)) = OutputStream::try_default() else {
+            let Ok(stream) = OutputStreamBuilder::open_default_stream() else {
                 eprintln!("[audio] Failed to open default output device");
                 return;
             };
+            let handle = stream.mixer();
             let mut sink: Option<Sink> = None;
+            let mut current_path: Option<String> = None;
+            let mut seek_offset: f64 = 0.0;
             let mut fft_buf = Vec::with_capacity(FFT_SIZE);
 
             loop {
@@ -319,26 +334,25 @@ impl AudioPlayer {
                             if let Ok(mut t) = tap_bg.lock() {
                                 *t = SharedTap::default();
                             }
-                            if let Ok(file) = File::open(&path) {
-                                if let Ok(source) = Decoder::new(BufReader::new(file)) {
-                                    let dur = source
-                                        .total_duration()
-                                        .map(|d| d.as_secs_f64())
-                                        .unwrap_or(0.0);
-                                    let metered = MeterSource::new(
-                                        source.convert_samples::<f32>(),
-                                        Arc::clone(&tap_bg),
-                                    );
-                                    if let Ok(new_sink) = Sink::try_new(&handle) {
-                                        new_sink.append(metered);
-                                        sink = Some(new_sink);
-                                        let mut st = state_bg.lock().unwrap();
-                                        st.playing = true;
-                                        st.position = 0.0;
-                                        st.duration = dur;
-                                        st.ended = false;
-                                    }
-                                }
+                            current_path = Some(path.clone());
+                            seek_offset = 0.0;
+                            if let Some(source) = open_decoder(&path) {
+                                let dur = source
+                                    .total_duration()
+                                    .map(|d| d.as_secs_f64())
+                                    .unwrap_or(0.0);
+                                let metered = MeterSource::new(
+                                    source,
+                                    Arc::clone(&tap_bg),
+                                );
+                                let new_sink = Sink::connect_new(handle);
+                                new_sink.append(metered);
+                                sink = Some(new_sink);
+                                let mut st = state_bg.lock().unwrap();
+                                st.playing = true;
+                                st.position = 0.0;
+                                st.duration = dur;
+                                st.ended = false;
                             }
                         }
                         Cmd::Play => {
@@ -358,15 +372,79 @@ impl AudioPlayer {
                             }
                         }
                         Cmd::Seek(secs) => {
-                            if let Some(s) = &sink {
-                                let _ = s.try_seek(Duration::from_secs_f64(secs.max(0.0)));
-                                state_bg.lock().unwrap().position = secs.max(0.0);
+                            let target_secs = secs.max(0.0);
+                            let target = Duration::from_secs_f64(target_secs);
+                            let was_playing = state_bg.lock().unwrap().playing;
+
+                            let mut seek_ok = false;
+                            if target_secs > 0.0 {
+                                if let Some(s) = &sink {
+                                    if s.try_seek(target).is_ok() {
+                                        seek_ok = true;
+                                        seek_offset = 0.0;
+                                        let mut st = state_bg.lock().unwrap();
+                                        st.position = target_secs;
+                                        st.ended = false;
+                                    }
+                                }
+                            }
+
+                            if !seek_ok {
+                                if let Some(path) = current_path.clone() {
+                                    if let Some(s) = sink.take() {
+                                        s.stop();
+                                    }
+                                    if let Ok(mut t) = tap_bg.lock() {
+                                        *t = SharedTap::default();
+                                    }
+                                    if let Some(source) = open_decoder(&path) {
+                                        let dur = source
+                                            .total_duration()
+                                            .map(|d| d.as_secs_f64())
+                                            .unwrap_or(0.0);
+
+                                        let mut f32_source = source;
+                                        if target_secs > 0.0 {
+                                            if let Err(e) = f32_source.try_seek(target) {
+                                                eprintln!(
+                                                    "[audio] try_seek({target_secs:.2}s) failed on {path}: {e:?} — skipping samples instead"
+                                                );
+                                                let skip_samples = (target_secs
+                                                    * f32_source.sample_rate() as f64
+                                                    * f32_source.channels() as f64)
+                                                    as u64;
+                                                for _ in 0..skip_samples {
+                                                    if f32_source.next().is_none() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        let metered =
+                                            MeterSource::new(f32_source, Arc::clone(&tap_bg));
+                                        let new_sink = Sink::connect_new(handle);
+                                        if !was_playing {
+                                            new_sink.pause();
+                                        }
+                                        new_sink.append(metered);
+                                        sink = Some(new_sink);
+                                        seek_offset = target_secs;
+                                        let mut st = state_bg.lock().unwrap();
+                                        st.playing = was_playing;
+                                        st.position = target_secs;
+                                        st.duration = dur;
+                                        st.ended = false;
+                                    }
+                                }
                             }
                         }
                         Cmd::Stop => {
                             if let Some(s) = sink.take() {
                                 s.stop();
                             }
+                            current_path = None;
+                            seek_offset = 0.0;
                             if let Ok(mut t) = tap_bg.lock() {
                                 *t = SharedTap::default();
                             }
@@ -388,7 +466,7 @@ impl AudioPlayer {
                                 st.ended = true;
                             }
                         } else {
-                            st.position = s.get_pos().as_secs_f64();
+                            st.position = seek_offset + s.get_pos().as_secs_f64();
                             st.playing = !s.is_paused();
                         }
                     }

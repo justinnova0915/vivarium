@@ -63,7 +63,9 @@ fn load_library(app: AppHandle, allowed: State<'_, Allowed>) -> Result<Vec<core:
         let _ = library::save(&file, &store);
     }
     sync_allowed(&allowed, &store);
-    Ok(library::sorted_tracks(&store))
+    let tracks = library::sorted_tracks(&store);
+    let paths: Vec<PathBuf> = tracks.iter().map(|t| PathBuf::from(&t.path)).collect();
+    Ok(tracks)
 }
 
 #[tauri::command]
@@ -86,6 +88,7 @@ async fn add_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -
         !tk.starts_with(&prefix)
     });
 
+    let scanned_paths: Vec<PathBuf> = scanned.iter().map(|t| PathBuf::from(&t.path)).collect();
     for t in scanned {
         let key = library::norm_key(std::path::Path::new(&t.path));
         store.tracks.insert(key, t);

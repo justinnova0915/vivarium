@@ -1,9 +1,8 @@
-//! Runs yt-dlp and reports progress to the press screen.
 use serde::Serialize;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tauri::{ipc::Channel, AppHandle, Manager};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -136,6 +135,7 @@ pub async fn press_start(app: AppHandle, url: String, on_event: Channel<PressEve
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("art");
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let app_bg = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut urls = Vec::new();
@@ -159,6 +159,7 @@ pub async fn press_start(app: AppHandle, url: String, on_event: Channel<PressEve
         if failed == total {
             return Err(last_error);
         }
+        let _ = app_bg.emit("library-changed", ());
         Ok(PressResult { dir: dir.to_string_lossy().into_owned(), failed })
     })
     .await

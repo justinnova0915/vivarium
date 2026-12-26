@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Button from "../components/Button";
 import { Flap } from "../components/Flap";
 import { fileUrl, imageMime } from "../lib/tauri";
@@ -14,7 +14,7 @@ type Props = {
   state: PressState;
   onStart: (url: string) => void;
   onReset: () => void;
-  /** The reveal has finished: add the files to the library. */
+  /** The press has finished: add the files to the library. */
   onFiled: (state: PressState) => void;
   onClose: () => void;
 };
@@ -25,6 +25,7 @@ export default function Press({ open, state, onStart, onReset, onFiled, onClose 
   const [artUrl, setArtUrl] = useState<string | null>(null);
   const [visited, setVisited] = useState(false);
   const [mountScene, setMountScene] = useState(false);
+  const filedRef = useRef(false);
 
   useEffect(() => {
     if (open) setVisited(true);
@@ -48,6 +49,18 @@ export default function Press({ open, state, onStart, onReset, onFiled, onClose 
     }
   }, [open]);
 
+  const { stage } = state;
+
+  // File into the library the instant pressing hits "ready", once per press.
+  useEffect(() => {
+    if (stage === "ready" && !filedRef.current) {
+      filedRef.current = true;
+      onFiled(state);
+    } else if (stage === "idle" || stage === "pressing") {
+      filedRef.current = false;
+    }
+  }, [stage, state, onFiled]);
+
   const thumb = state.files[state.files.length - 1]?.thumb ?? null;
   useEffect(() => {
     setArtUrl(null);
@@ -66,7 +79,6 @@ export default function Press({ open, state, onStart, onReset, onFiled, onClose 
     };
   }, [thumb]);
 
-  const { stage } = state;
   const heading = { idle: "vinyl press", pressing: "pressing", ready: "pressed", error: "bad press" }[stage];
   const shouldMountScene = IS_LINUX ? mountScene : visited;
 
@@ -79,7 +91,6 @@ export default function Press({ open, state, onStart, onReset, onFiled, onClose 
           visible={open}
           skip={skip}
           onDone={() => {
-            onFiled(state);
             setUrl("");
             onReset();
           }}

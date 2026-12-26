@@ -25,7 +25,7 @@ sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 notify = "8"
-rodio = "0.20"
+rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-all"] }
 rustfft = "6.4.1"
 
 [profile.release]

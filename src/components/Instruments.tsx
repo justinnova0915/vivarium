@@ -38,7 +38,7 @@ export function Instruments(p: {
   const lv = useRef<number[]>(Array(16).fill(0));
   const sRef = useRef(s);
   sRef.current = s;
-
+  const lastTick = useRef(0);
   const fpsFrames = useRef(0);
   const fpsLast = useRef(performance.now());
 
@@ -158,10 +158,14 @@ export function Instruments(p: {
         sg.lineTo(x, 32 - v * 30);
       }
       sg.stroke();
-      tick();
+
+      const now = performance.now();
+      if (now - lastTick.current >= 100) {
+        lastTick.current = now;
+        tick();
+      }
 
       fpsFrames.current++;
-      const now = performance.now();
       if (now - fpsLast.current >= 1000) {
         console.log("Instruments FPS:", fpsFrames.current);
         fpsFrames.current = 0;
