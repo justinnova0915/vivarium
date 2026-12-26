@@ -7,7 +7,7 @@ import type { DiscLaunch, ExtractRequest, OriginGetter, QueueSleeve, QueueTrack 
 import type { AlbumGroup, LibraryTrack, RepeatMode } from "./library/types";
 import NewLibrary from "./library/Library";
 import type { LibraryRelease } from "./library/types";
-import "./library/library.css";
+import "./library/Library.css";
 import Inspect from "./inspect/Inspect";
 import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./inspect/Inspect";
 import { Flap, FLAP_MAX } from "./components/Flap";
