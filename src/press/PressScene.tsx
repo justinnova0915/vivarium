@@ -8,8 +8,8 @@ import {
   easeOutCubic,
   makeSheenTex,
   prefersReducedMotion,
-} from "../media";
-import { platterRadius } from "../Scene";
+} from "../lib/media";
+import { platterRadius } from "../scene/Scene";
 import type { PressState } from "./usePress";
 
 const FOV = 28;

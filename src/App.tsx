@@ -1,30 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import Scene, { platterRadius } from "./Scene";
-import type { Spin } from "./Scene";
-import QueueBin from "./queue";
-import type { DiscLaunch, ExtractRequest, OriginGetter, QueueSleeve, QueueTrack } from "./queue";
-import type { AlbumGroup, LibraryTrack, RepeatMode } from "./Library";
+import Scene, { platterRadius } from "./scene/Scene";
+import type { Spin } from "./scene/Scene";
+import QueueBin from "./queue/queue";
+import type { DiscLaunch, ExtractRequest, OriginGetter, QueueSleeve, QueueTrack } from "./queue/queue";
+import type { AlbumGroup, LibraryTrack, RepeatMode } from "./library/types";
 import NewLibrary from "./library/Library";
 import type { LibraryRelease } from "./library/types";
 import "./library/library.css";
-import Inspect from "./Inspect";
-import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./Inspect";
-import { Flap, FLAP_MAX } from "./Flap";
-import { FlyingDisc } from "./FlyingDisc";
-import type { Transfer } from "./FlyingDisc";
-import Button from "./Button";
-import { fmt, Instruments } from "./Instruments";
-import type { AudioGraph } from "./Instruments";
-import { prefersReducedMotion } from "./media";
-import { parseName } from "./parse";
+import Inspect from "./inspect/Inspect";
+import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./inspect/Inspect";
+import { Flap, FLAP_MAX } from "./components/Flap";
+import { FlyingDisc } from "./components/FlyingDisc";
+import type { Transfer } from "./components/FlyingDisc";
+import Button from "./components/Button";
+import { fmt, Instruments } from "./components/Instruments";
+import type { AudioGraph } from "./components/Instruments";
+import { prefersReducedMotion } from "./lib/media";
+import { parseName } from "./lib/parse";
 import Press from "./press/Press";
 import { usePress } from "./press/usePress";
 import type { PressState } from "./press/usePress";
-import { addFolder, AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, loadLibrary, pickFolder } from "./tauri";
-import Lyrics from "./Lyrics";
-import type { RawTrack } from "./tauri";
-import "./App.css";
+import { addFolder, AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, loadLibrary, pickFolder } from "./lib/tauri";
+import Lyrics from "./hud/Lyrics";
+import type { RawTrack } from "./lib/tauri";
+import "./styles/App.css";
 
 type Track = LibraryTrack;
 type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
@@ -82,7 +82,6 @@ export default function App() {
   const [phase, setPhase] = useState<ViewPhase>("listen");
   const [tray, setTray] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>("off");
-  const [q, setQ] = useState("");
   const [win, setWin] = useState({ w: innerWidth, h: innerHeight });
   const [meta, setMeta] = useState<Record<string, Meta>>(() => {
     try { return JSON.parse(localStorage.getItem("vivarium.meta") || "{}"); } catch { return {}; }
@@ -560,11 +559,8 @@ export default function App() {
       a.push(t);
       m.set(k, a);
     });
-    const s = q.trim().toLowerCase();
-    return [...m]
-      .map(([name, tracks]) => ({ name, tracks }))
-      .filter((a) => !s || a.name.toLowerCase().includes(s) || a.tracks.some((t) => `${t.title} ${t.artist}`.toLowerCase().includes(s)));
-  }, [lib, q]);
+    return [...m].map(([name, tracks]) => ({ name, tracks }));
+  }, [lib]);
 
   const libraryReleases = useMemo<LibraryRelease[]>(() => {
     return albums.map((a) => {
@@ -684,18 +680,24 @@ export default function App() {
   };
 
   const filePressed = async (done: PressState) => {
+    const artTask = Promise.allSettled(
+      done.files
+        .filter((f) => f.thumb)
+        .map(async (f) => {
+          saveMeta(f.path, { art: await importArt(f.thumb!) });
+        })
+    );
+
     try {
-      for (const f of done.files) {
-        if (f.thumb) saveMeta(f.path, { art: await importArt(f.thumb) });
-      }
-    } catch {
-      setNote("Saved, but couldn't set the cover art.");
-    }
-    try {
-      await addFolder(done.dir);
-      setLib(toTracks(await loadLibrary()));
+      const updated = await addFolder(done.dir);
+      setLib(toTracks(updated));
     } catch (err) {
       setNote(`Saved, but the library didn't refresh: ${String(err)}`);
+    }
+
+    const results = await artTask;
+    if (results.some((r) => r.status === "rejected")) {
+      setNote("Saved, but couldn't set the cover art.");
     }
   };
 
@@ -1189,7 +1191,6 @@ export default function App() {
       >
         <NewLibrary
           releases={libraryReleases}
-          queueCount={queue.length}
           queueOpen={tray}
           inView={phase === "enter-library" || phase === "library" || phase === "exit-library"}
           inspectedKey={inspected?.source === "library" ? inspected.albumName : exitHiddenKey}

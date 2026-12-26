@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef } from "react";
-import type { Spin } from "./Scene";
+import type { Spin } from "../scene/Scene";
 import StereoMeters from "./Meters";
 
 export type AudioGraph = {

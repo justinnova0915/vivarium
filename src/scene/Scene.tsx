@@ -1,7 +1,7 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import { drawGrooveCanvas, drawLabelCanvas, easeInOutCubic, easeOutCubic, makeSheenTex } from "./media";
+import { drawGrooveCanvas, drawLabelCanvas, easeInOutCubic, easeOutCubic, makeSheenTex } from "../lib/media";
 
 export type Spin = { angle: number; speed: number; scrubbing: boolean };
 export const platterRadius = (w: number, h: number) => Math.min(w, h) * 0.34;

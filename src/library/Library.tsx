@@ -3,9 +3,9 @@ import type { ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as THREE from "three";
-import type { InspectOrigin } from "../Inspect";
-import { CrateSleeveMesh, NO_RAYCAST } from "../jacket3d";
-import { drawCroppedArt, easeInOutCubic, easeOutCubic, registerImage } from "../media";
+import type { InspectOrigin } from "../inspect/Inspect";
+import { CrateSleeveMesh, NO_RAYCAST } from "../components/jacket3d";
+import { drawCroppedArt, easeInOutCubic, easeOutCubic, registerImage } from "../lib/media";
 import { LibraryBar } from "./LibraryBar";
 import { computeGridLayout, SLEEVE_SIZE, SLEEVE_GAP } from "./layout";
 import type { LibraryRelease, SleeveSlot, SortKey } from "./types";
@@ -684,7 +684,6 @@ function ExpanseScene({
 
 export interface LibraryProps {
   releases: LibraryRelease[];
-  queueCount: number;
   queueOpen: boolean;
   inView?: boolean;
   inspectedKey?: string | null;
@@ -700,7 +699,6 @@ export interface LibraryProps {
 
 export default function Library({
   releases,
-  queueCount,
   queueOpen,
   inView = true,
   inspectedKey = null,
@@ -804,7 +802,6 @@ export default function Library({
         onSortChange={setSort}
         matchCount={matchCount}
         totalCount={releases.length}
-        queueCount={queueCount}
         queueOpen={queueOpen}
         onToggleQueue={onToggleQueue}
         onClose={onClose}

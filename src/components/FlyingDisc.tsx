@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import type { Spin } from "./Scene";
-import type { DiscLaunch } from "./queue";
-import { drawVinylDisc, easeInOutCubic, easeOutCubic, getCachedImage, registerImage } from "./media";
+import type { Spin } from "../scene/Scene";
+import type { DiscLaunch } from "../queue/queue";
+import { drawVinylDisc, easeInOutCubic, easeOutCubic, getCachedImage, registerImage } from "../lib/media";
 
 export type Transfer = {
   id: number;

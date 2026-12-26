@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import Button from "../Button";
-import { Flap } from "../Flap";
-import { fileUrl, imageMime } from "../tauri";
+import Button from "../components/Button";
+import { Flap } from "../components/Flap";
+import { fileUrl, imageMime } from "../lib/tauri";
 import PressScene from "./PressScene";
 import type { PressState } from "./usePress";
 import "./press.css";
@@ -20,17 +20,11 @@ export default function Press({ open, state, onStart, onReset, onFiled, onClose 
   const [url, setUrl] = useState("");
   const [skip, setSkip] = useState(0);
   const [artUrl, setArtUrl] = useState<string | null>(null);
-  const [win, setWin] = useState({ w: innerWidth, h: innerHeight });
   const [visited, setVisited] = useState(false);
 
   useEffect(() => {
     if (open) setVisited(true);
   }, [open]);
-  useEffect(() => {
-    const f = () => setWin({ w: innerWidth, h: innerHeight });
-    addEventListener("resize", f);
-    return () => removeEventListener("resize", f);
-  }, []);
 
   const thumb = state.files[state.files.length - 1]?.thumb ?? null;
   useEffect(() => {

@@ -1,4 +1,4 @@
-import Button from "../Button";
+import Button from "../components/Button";
 import { SortKey } from "./types";
 
 const SORT_OPTIONS: { key: SortKey; label: string }[] = [
@@ -15,7 +15,6 @@ export interface LibraryBarProps {
   onSortChange: (sort: SortKey) => void;
   matchCount: number;
   totalCount: number;
-  queueCount: number;
   queueOpen: boolean;
   onToggleQueue: () => void;
   onClose: () => void;
@@ -30,7 +29,6 @@ export function LibraryBar({
   onSortChange,
   matchCount,
   totalCount,
-  queueCount,
   queueOpen,
   onToggleQueue,
   onClose,

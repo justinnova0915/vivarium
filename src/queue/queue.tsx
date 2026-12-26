@@ -2,9 +2,9 @@ import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import type { ThreeEvent } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import type { InspectOrigin, InspectPhase, OccluderBox } from "./Inspect";
-import { drawCroppedArt, easeInOutCubic, easeOutQuart, prefersReducedMotion, registerImage, trimText } from "./media";
-import { BoxMaterials, CrateSleeveMesh, NO_RAYCAST } from "./jacket3d";
+import type { InspectOrigin, InspectPhase, OccluderBox } from "../inspect/Inspect";
+import { drawCroppedArt, easeInOutCubic, easeOutQuart, prefersReducedMotion, registerImage, trimText } from "../lib/media";
+import { BoxMaterials, CrateSleeveMesh, NO_RAYCAST } from "../components/jacket3d";
 import "./queue.css";
 
 export type QueueTrack = {

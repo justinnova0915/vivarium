@@ -16,8 +16,8 @@ import {
   registerImage,
   trimText,
   TWO_PI,
-} from "./media";
-import { BoxMaterials, NO_RAYCAST } from "./jacket3d";
+} from "../lib/media";
+import { BoxMaterials, NO_RAYCAST } from "../components/jacket3d";
 import "./Inspect.css";
 
 export type InspectTrack = {
@@ -1750,7 +1750,7 @@ export default function Inspect(p: Props) {
     pRef.current.onClose();
   }, []);
 
-  const handlePlayExitComplete = useCallback((trackIdx: number) => {
+  const handlePlayExitComplete = useCallback(() => {
     closingRef.current = false;
     keepSourceHiddenRef.current = true;
     prevOpenKeyRef.current = null;

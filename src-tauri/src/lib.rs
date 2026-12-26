@@ -2,9 +2,10 @@ mod core;
 mod library;
 mod lyrics;
 mod press;
+mod watcher;
 
-use std::{path::PathBuf, sync::Mutex};
-use tauri::{ipc::Response, AppHandle, Manager, State};
+use std::{path::{self, PathBuf}, sync::Mutex};
+use tauri::{ipc::Response, AppHandle, Manager, State, Emitter};
 
 #[derive(Default)]
 struct Allowed(Mutex<Vec<PathBuf>>);
@@ -21,6 +22,7 @@ fn lyrics_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(d)
 }
 
+/// returns path to library JSON file 
 fn library_file(app: &AppHandle) -> Result<PathBuf, String> {
     let d = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -190,6 +192,16 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(Allowed::default())
+        .manage(watcher::LibWatcher(std::sync::Mutex::new(None)))
+        .setup(move |app| {
+            let app_handle = app.handle().clone();
+            let folders: Vec<PathBuf> = library_file(&app_handle).map(|file| library::load(&file).folders.into_iter().map(PathBuf::from).collect()).unwrap_or_default();
+            let w = watcher::start(folders, move || {
+                let _ = app_handle.emit("library-changed", ());
+            })?;
+            *app.state::<watcher::LibWatcher>().0.lock().unwrap() = Some(w);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             load_library,
             add_folder,

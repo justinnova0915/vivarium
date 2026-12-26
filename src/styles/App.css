@@ -31,7 +31,6 @@ button, input { font: inherit; color: inherit; }
 /* Sequential HUD reentry: parked hidden while turntable settles into center */
 .listen.hud-hidden .lines,
 .listen.hud-hidden .frame,
-.listen.hud-hidden .stamp,
 .listen.hud-hidden .title,
 .listen.hud-hidden .nav,
 .listen.hud-hidden .transport,
@@ -49,7 +48,6 @@ button, input { font: inherit; color: inherit; }
 .listen.hud-hidden .frame,
 .listen.hud-hidden .lines { transform: scale(1.035); }
 .listen.hud-hidden .title { transform: translateY(-14px); }
-.listen.hud-hidden .stamp { transform: translateX(-50%) translateY(10px); }
 .listen.hud-hidden .nav { transform: translateY(-12px); }
 .listen.hud-hidden .transport { transform: translateY(14px); }
 .listen.hud-hidden .meters,
@@ -131,13 +129,6 @@ button, input { font: inherit; color: inherit; }
     opacity 0.26s ease 0.4s,
     transform 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.4s;
 }
-.listen.hud-enter .stamp {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0);
-  transition:
-    opacity 0.24s ease 0.44s,
-    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1) 0.44s;
-}
 
 /* Library expanse: sits underneath, fades in as the table clears the top */
 .library {
@@ -197,19 +188,6 @@ button, input { font: inherit; color: inherit; }
 .scrub { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 50%; touch-action: none; }
 
 
-.stamp {
-  position: absolute;
-  left: 50%;
-  bottom: 26px;
-  transform: translateX(-50%);
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: rgba(23, 23, 22, 0.36);
-  pointer-events: none;
-  white-space: nowrap;
-}
 
 
 .btn {
@@ -413,7 +391,7 @@ button, input { font: inherit; color: inherit; }
   .listen.hud-enter .title, .listen.hud-enter .nav, .listen.hud-enter .transport,
   .listen.hud-enter .meters, .listen.hud-enter .read, .listen.hud-enter .phase,
   .listen.hud-enter .stereo-meters,
-  .listen.hud-enter .scope, .listen.hud-enter .stamp {
+  .listen.hud-enter .scope {
     transition-duration: 0.01s !important;
     transition-delay: 0s !important;
   }
