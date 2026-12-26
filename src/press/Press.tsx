@@ -6,6 +6,9 @@ import PressScene from "./PressScene";
 import type { PressState } from "./usePress";
 import "./press.css";
 
+const IS_LINUX = /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
+const CLOSE_TRANSITION_MS = 650;
+
 type Props = {
   open: boolean;
   state: PressState;
@@ -21,9 +24,28 @@ export default function Press({ open, state, onStart, onReset, onFiled, onClose 
   const [skip, setSkip] = useState(0);
   const [artUrl, setArtUrl] = useState<string | null>(null);
   const [visited, setVisited] = useState(false);
+  const [mountScene, setMountScene] = useState(false);
 
   useEffect(() => {
     if (open) setVisited(true);
+  }, [open]);
+
+  useEffect(() => {
+    if (!IS_LINUX) return;
+    if (open) {
+      let raf1 = 0;
+      let raf2 = 0;
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setMountScene(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    } else {
+      const t = window.setTimeout(() => setMountScene(false), CLOSE_TRANSITION_MS);
+      return () => clearTimeout(t);
+    }
   }, [open]);
 
   const thumb = state.files[state.files.length - 1]?.thumb ?? null;
@@ -46,10 +68,11 @@ export default function Press({ open, state, onStart, onReset, onFiled, onClose 
 
   const { stage } = state;
   const heading = { idle: "vinyl press", pressing: "pressing", ready: "pressed", error: "bad press" }[stage];
+  const shouldMountScene = IS_LINUX ? mountScene : visited;
 
   return (
     <div className={"pane press" + (open ? " in" : "")} aria-hidden={!open} {...(open ? {} : { inert: true })}>
-      {visited && (
+      {shouldMountScene && (
         <PressScene
           state={state}
           artUrl={artUrl}

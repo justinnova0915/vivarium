@@ -21,10 +21,28 @@ import { parseName } from "./lib/parse";
 import Press from "./press/Press";
 import { usePress } from "./press/usePress";
 import type { PressState } from "./press/usePress";
-import { addFolder, AUDIO_MIME, browserFiles, fetchArt, fileUrl, imageMime, importArt, loadLibrary, pickFolder } from "./lib/tauri";
+import {
+  addFolder,
+  AUDIO_MIME,
+  audioAnalysis,
+  audioLoad,
+  audioPause,
+  audioPlay,
+  audioSeek,
+  audioStop,
+  browserFiles,
+  fetchArt,
+  fileUrl,
+  imageMime,
+  importArt,
+  loadLibrary,
+  pickFolder,
+} from "./lib/tauri";
+import type { AudioAnalysis, RawTrack } from "./lib/tauri";
 import Lyrics from "./hud/Lyrics";
-import type { RawTrack } from "./lib/tauri";
 import "./styles/App.css";
+
+const IS_LINUX = /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
 
 type Track = LibraryTrack;
 type Meta = { title?: string; artist?: string; feat?: string; art?: string; artIndex?: number };
@@ -99,11 +117,58 @@ export default function App() {
   const [exitHiddenKey, setExitHiddenKey] = useState<string | null>(null);
   const [extractReq, setExtractReq] = useState<ExtractRequest | null>(null);
   const [pressOpen, setPressOpen] = useState(false);
+  const libPausedForPress = IS_LINUX && pressOpen;
   const press = usePress();
   const pressOpenRef = useRef(false);
   pressOpenRef.current = pressOpen;
 
   const audio = useMemo(() => new Audio(), []);
+  const analysisRef = useRef<AudioAnalysis | null>(null);
+  const nativeState = useRef({ playing: false, position: 0, ended: false });
+  const nativeEndedHandled = useRef(false);
+  const nextRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    if (!IS_LINUX) return;
+    let raf = 0;
+    let alive = true;
+    let inFlight = false;
+
+    const poll = () => {
+      if (!alive) return;
+      if (!inFlight) {
+        inFlight = true;
+        audioAnalysis()
+          .then((st) => {
+            if (!alive) return;
+            analysisRef.current = st;
+            nativeState.current = {
+              playing: st.playing,
+              position: st.position,
+              ended: st.ended,
+            };
+            if (st.ended && !nativeEndedHandled.current) {
+              nativeEndedHandled.current = true;
+              nextRef.current();
+            } else if (!st.ended) {
+              nativeEndedHandled.current = false;
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false;
+          });
+      }
+      raf = requestAnimationFrame(poll);
+    };
+
+    raf = requestAnimationFrame(poll);
+    return () => {
+      alive = false;
+      cancelAnimationFrame(raf);
+    };
+  }, []);
+
   const graph = useRef<AudioGraph | null>(null);
   const spin = useRef<Spin>({ angle: 0, speed: 0, scrubbing: false });
   const hudRef = useRef<HTMLDivElement>(null);
@@ -197,7 +262,13 @@ export default function App() {
     return { title: m.title ?? t.title, artist: m.artist ?? t.artist, feat: m.feat ?? t.feat };
   };
   const ci = cur ? info(cur) : null;
-  const liveFrac = audio.duration ? Math.min(1, audio.currentTime / audio.duration) : 0;
+  const liveFrac = IS_LINUX
+    ? cur?.duration
+      ? Math.min(1, nativeState.current.position / cur.duration)
+      : 0
+    : audio.duration
+      ? Math.min(1, audio.currentTime / audio.duration)
+      : 0;
 
   const { bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur } = useMemo(() => {
     if (!curItem) return { bandFracs: [] as number[], trackStartFrac: 0, trackSpanFrac: 1, releaseTotalDur: 0 };
@@ -236,6 +307,7 @@ export default function App() {
     clearTimeout(landFallbackTimer.current);
     clearTimeout(fadeRemoveTimer.current);
     clearTimeout(phaseTimer.current);
+    if (IS_LINUX) void audioStop();
   }, []);
 
   useEffect(() => {
@@ -249,6 +321,20 @@ export default function App() {
   const loadAudioFile = async (t: Track, seekSec: number | null = null) => {
     const token = ++seatToken.current;
     try {
+      if (IS_LINUX) {
+        nativeEndedHandled.current = false;
+        nativeState.current = { playing: wantPlay.current, position: seekSec ?? 0, ended: false };
+        if (analysisRef.current) {
+          analysisRef.current.playing = wantPlay.current;
+          analysisRef.current.position = seekSec ?? 0;
+          analysisRef.current.ended = false;
+        }
+        await audioLoad(t.path);
+        if (token !== seatToken.current) return;
+        if (seekSec !== null && seekSec > 0) await audioSeek(seekSec);
+        if (!wantPlay.current) await audioPause();
+        return;
+      }
       const url = await fileUrl(t.path, t.mime);
       if (token !== seatToken.current) return URL.revokeObjectURL(url);
       if (curUrl.current) URL.revokeObjectURL(curUrl.current);
@@ -303,7 +389,8 @@ export default function App() {
     clearTimeout(fadeRemoveTimer.current);
     ensureGraph();
     wantPlay.current = true;
-    audio.pause();
+    if (IS_LINUX) void audioPause();
+    else audio.pause();
     setPlaying(true);
     pendingTrackIdxRef.current = tIdx;
     setInstantSeatKey(null);
@@ -358,6 +445,7 @@ export default function App() {
   };
 
   const ensureGraph = () => {
+    if (IS_LINUX) return;
     if (graph.current) {
       if (graph.current.ctx.state === "suspended") graph.current.ctx.resume();
       return;
@@ -385,12 +473,14 @@ export default function App() {
   const play = () => {
     ensureGraph();
     wantPlay.current = true;
-    if (audio.src) audio.play().catch(() => {});
+    if (IS_LINUX) void audioPlay();
+    else if (audio.src) audio.play().catch(() => {});
     setPlaying(true);
   };
   const pause = () => {
     wantPlay.current = false;
-    audio.pause();
+    if (IS_LINUX) void audioPause();
+    else audio.pause();
     setPlaying(false);
   };
   const toggle = () => cur && (playing ? pause() : play());
@@ -399,8 +489,16 @@ export default function App() {
     cancelTransfer();
     if (!curItem) return;
     if (repeat === "one" && cur) {
-      audio.currentTime = 0;
-      audio.play().catch(() => {});
+      if (IS_LINUX) {
+        nativeEndedHandled.current = false;
+        nativeState.current.position = 0;
+        if (analysisRef.current) analysisRef.current.position = 0;
+        void audioSeek(0);
+        void audioPlay();
+      } else {
+        audio.currentTime = 0;
+        audio.play().catch(() => {});
+      }
       return;
     }
     if (safeTrackIdx < curItem.tracks.length - 1) {
@@ -419,14 +517,29 @@ export default function App() {
       setTrackIdx(0);
     } else {
       pause();
-      audio.currentTime = 0;
+      if (IS_LINUX) {
+        nativeState.current.position = 0;
+        if (analysisRef.current) analysisRef.current.position = 0;
+        void audioSeek(0);
+      } else {
+        audio.currentTime = 0;
+      }
     }
   };
+  nextRef.current = next;
+
   const prev = () => {
     cancelTransfer();
     if (!curItem) return;
-    if (audio.currentTime > 3) {
-      audio.currentTime = 0;
+    const curPos = IS_LINUX ? nativeState.current.position : audio.currentTime;
+    if (curPos > 3) {
+      if (IS_LINUX) {
+        nativeState.current.position = 0;
+        if (analysisRef.current) analysisRef.current.position = 0;
+        void audioSeek(0);
+      } else {
+        audio.currentTime = 0;
+      }
       return;
     }
     if (safeTrackIdx > 0) {
@@ -442,7 +555,13 @@ export default function App() {
       setIdx(idx - 1);
       setTrackIdx(Math.max(0, prevItem.tracks.length - 1));
     } else {
-      audio.currentTime = 0;
+      if (IS_LINUX) {
+        nativeState.current.position = 0;
+        if (analysisRef.current) analysisRef.current.position = 0;
+        void audioSeek(0);
+      } else {
+        audio.currentTime = 0;
+      }
     }
   };
 
@@ -455,7 +574,13 @@ export default function App() {
       if (targetSec <= durs[i] || i === curItem.tracks.length - 1) {
         const clamped = Math.max(0, Math.min(durs[i], targetSec));
         if (i === safeTrackIdx) {
-          if (audio.duration) audio.currentTime = Math.min(audio.duration, clamped);
+          if (IS_LINUX) {
+            nativeState.current.position = clamped;
+            if (analysisRef.current) analysisRef.current.position = clamped;
+            void audioSeek(clamped);
+          } else if (audio.duration) {
+            audio.currentTime = Math.min(audio.duration, clamped);
+          }
         } else {
           setTrackIdx(i);
           pendingSeekSecRef.current = clamped;
@@ -479,10 +604,11 @@ export default function App() {
   };
 
   useEffect(() => {
-    audio.pause();
+    if (IS_LINUX) void audioPause();
+    else audio.pause();
   }, [curItem?.id, nonce, audio]);
   useEffect(() => {
-    audio.onended = () => next();
+    if (!IS_LINUX) audio.onended = () => next();
   });
 
   const setArt = (key: string, url: string) => {
@@ -615,7 +741,8 @@ export default function App() {
     cancelTransfer();
     ensureGraph();
     wantPlay.current = true;
-    audio.pause();
+    if (IS_LINUX) void audioPause();
+    else audio.pause();
     const item = makeReleaseItem(a);
     queueRef.current = [item];
     setQueue([item]);
@@ -730,8 +857,10 @@ export default function App() {
     if (!it) return;
     const tIdx = nextTrackIdx !== undefined ? Math.max(0, Math.min(it.tracks.length - 1, nextTrackIdx)) : 0;
     if (i === idx) {
-      if (tIdx === safeTrackIdx) audio.play().catch(() => {});
-      else {
+      if (tIdx === safeTrackIdx) {
+        if (IS_LINUX) void audioPlay();
+        else audio.play().catch(() => {});
+      } else {
         setTrackIdx(tIdx);
         loadAudioFile(it.tracks[tIdx]);
       }
@@ -956,9 +1085,23 @@ export default function App() {
     if ((e.target as HTMLElement).tagName === "INPUT") return;
     if (pressOpenRef.current && (e.key === "q" || e.key === "l")) return;
     if (e.code === "Space") { e.preventDefault(); toggle(); }
-    else if (e.code === "ArrowRight") e.shiftKey ? next() : (audio.currentTime += 5);
-    else if (e.code === "ArrowLeft") e.shiftKey ? prev() : (audio.currentTime -= 5);
-    else if (!inspectedRef.current && e.key === "q") setTray((t) => !t);
+    else if (e.code === "ArrowRight") {
+      if (e.shiftKey) next();
+      else if (IS_LINUX) {
+        const t = Math.min(cur?.duration || Infinity, nativeState.current.position + 5);
+        nativeState.current.position = t;
+        if (analysisRef.current) analysisRef.current.position = t;
+        void audioSeek(t);
+      } else audio.currentTime += 5;
+    } else if (e.code === "ArrowLeft") {
+      if (e.shiftKey) prev();
+      else if (IS_LINUX) {
+        const t = Math.max(0, nativeState.current.position - 5);
+        nativeState.current.position = t;
+        if (analysisRef.current) analysisRef.current.position = t;
+        void audioSeek(t);
+      } else audio.currentTime -= 5;
+    } else if (!inspectedRef.current && e.key === "q") setTray((t) => !t);
     else if (!inspectedRef.current && e.key === "l") goToView(viewRef.current === "listen" ? "library" : "listen");
   };
   useEffect(() => {
@@ -994,7 +1137,7 @@ export default function App() {
   };
   const recDown = (e: React.PointerEvent) => {
     e.currentTarget.setPointerCapture(e.pointerId);
-    rec.current = { a: ang(e), moved: 0, was: !audio.paused };
+    rec.current = { a: ang(e), moved: 0, was: IS_LINUX ? playing : !audio.paused };
   };
   const recMove = (e: React.PointerEvent) => {
     const r = rec.current;
@@ -1008,11 +1151,20 @@ export default function App() {
     if (r.moved > 0.12) {
       if (!spin.current.scrubbing) {
         spin.current.scrubbing = true;
-        audio.pause();
+        if (IS_LINUX) void audioPause();
+        else audio.pause();
       }
       spin.current.angle += d;
-      const dur = audio.duration || 0;
-      audio.currentTime = Math.min(dur, Math.max(0, audio.currentTime + (d / (2 * Math.PI)) * SECS_PER_REV));
+      const dur = IS_LINUX ? (cur.duration || 0) : (audio.duration || 0);
+      const basePos = IS_LINUX ? nativeState.current.position : audio.currentTime;
+      const nextPos = Math.min(dur, Math.max(0, basePos + (d / (2 * Math.PI)) * SECS_PER_REV));
+      if (IS_LINUX) {
+        nativeState.current.position = nextPos;
+        if (analysisRef.current) analysisRef.current.position = nextPos;
+        void audioSeek(nextPos);
+      } else {
+        audio.currentTime = nextPos;
+      }
     }
   };
   const recUp = () => {
@@ -1022,7 +1174,10 @@ export default function App() {
     if (r.moved <= 0.12) toggle();
     else {
       spin.current.scrubbing = false;
-      if (r.was) audio.play().catch(() => {});
+      if (r.was) {
+        if (IS_LINUX) void audioPlay();
+        else audio.play().catch(() => {});
+      }
     }
   };
 
@@ -1129,6 +1284,16 @@ export default function App() {
           </div>
           <Lyrics
             audio={audio}
+            analysis={IS_LINUX ? analysisRef : undefined}
+            onSeek={
+              IS_LINUX
+                ? (secs) => {
+                    nativeState.current.position = secs;
+                    if (analysisRef.current) analysisRef.current.position = secs;
+                    void audioSeek(secs);
+                  }
+                : undefined
+            }
             path={cur?.path}
             artist={ci?.artist}
             title={ci?.title}
@@ -1144,6 +1309,7 @@ export default function App() {
           <Instruments
             audio={audio}
             graph={graph}
+            analysis={IS_LINUX ? analysisRef : undefined}
             spin={spin}
             bandFracs={bandFracs}
             trackStartFrac={trackStartFrac}
@@ -1189,34 +1355,37 @@ export default function App() {
         }
         style={{ display: hideLibrary ? "none" : undefined }}
       >
-        <NewLibrary
-          releases={libraryReleases}
-          queueOpen={tray}
-          inView={phase === "enter-library" || phase === "library" || phase === "exit-library"}
-          inspectedKey={inspected?.source === "library" ? inspected.albumName : exitHiddenKey}
-          hideInspected={sourceHidden || Boolean(exitHiddenKey)}
-          originGetterRef={albumOriginGetterRef}
-          onToggleQueue={() => setTray((t) => !t)}
-          onDropToQueue={(rel) => {
-            const full = albums.find((a) => a.name === rel.key);
-            if (full) addAlbum(full);
-          }}
-          onClose={() => goToView("listen")}
-          pressLabel={
-            press.state.stage === "pressing" ? `Press ${Math.floor(press.state.progress * 100)}%`
-              : press.state.stage === "ready" ? "Press ready"
-              : press.state.stage === "error" ? "Press failed"
-              : "Press"
-          }
-          onOpenPress={() => {
-            setTray(false);
-            setPressOpen(true);
-          }}
-          onInspect={(rel, origin) => {
-            const full = albums.find((a) => a.name === rel.key);
-            if (full) openInspectAlbum(full, origin);
-          }}
-        />
+        {(!IS_LINUX || !hideLibrary) && (
+          <NewLibrary
+            releases={libraryReleases}
+            queueOpen={tray}
+            inView={phase === "enter-library" || phase === "library" || phase === "exit-library"}
+            paused={IS_LINUX && libPausedForPress}
+            inspectedKey={inspected?.source === "library" ? inspected.albumName : exitHiddenKey}
+            hideInspected={sourceHidden || Boolean(exitHiddenKey)}
+            originGetterRef={albumOriginGetterRef}
+            onToggleQueue={() => setTray((t) => !t)}
+            onDropToQueue={(rel) => {
+              const full = albums.find((a) => a.name === rel.key);
+              if (full) addAlbum(full);
+            }}
+            onClose={() => goToView("listen")}
+            pressLabel={
+              press.state.stage === "pressing" ? `Press ${Math.floor(press.state.progress * 100)}%`
+                : press.state.stage === "ready" ? "Press ready"
+                : press.state.stage === "error" ? "Press failed"
+                : "Press"
+            }
+            onOpenPress={() => {
+              setTray(false);
+              setPressOpen(true);
+            }}
+            onInspect={(rel, origin) => {
+              const full = albums.find((a) => a.name === rel.key);
+              if (full) openInspectAlbum(full, origin);
+            }}
+          />
+        )}
       </div>
 
       <Press

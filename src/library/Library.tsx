@@ -10,6 +10,8 @@ import { LibraryBar } from "./LibraryBar";
 import { computeGridLayout, SLEEVE_SIZE, SLEEVE_GAP } from "./layout";
 import type { LibraryRelease, SleeveSlot, SortKey } from "./types";
 
+const IS_LINUX = /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
+
 const CARD_T = 1.0;
 const CAVITY = 2.0;
 const WALL_W = 2.0;
@@ -205,7 +207,14 @@ function ExpanseSleeve({
     }
     let dead = false;
     const el = new Image();
-    if (!url.startsWith("blob:") && !url.startsWith("data:")) el.crossOrigin = "anonymous";
+    if (
+      !url.startsWith("blob:") &&
+      !url.startsWith("data:") &&
+      !url.startsWith("asset:") &&
+      !url.startsWith("http://asset.localhost")
+    ) {
+      el.crossOrigin = "anonymous";
+    }
     el.onload = () => {
       if (!dead) {
         registerImage(url, el);
@@ -686,6 +695,7 @@ export interface LibraryProps {
   releases: LibraryRelease[];
   queueOpen: boolean;
   inView?: boolean;
+  paused?: boolean;
   inspectedKey?: string | null;
   hideInspected?: boolean;
   originGetterRef?: React.MutableRefObject<((key: string) => InspectOrigin | null) | null>;
@@ -701,6 +711,7 @@ export default function Library({
   releases,
   queueOpen,
   inView = true,
+  paused = false,
   inspectedKey = null,
   hideInspected = true,
   originGetterRef,
@@ -827,6 +838,8 @@ export default function Library({
           flat
           shadows="percentage"
           dpr={[1, 2]}
+          frameloop={!IS_LINUX || (inView && !paused) ? "always" : "demand"}
+          gl={{ preserveDrawingBuffer: true }}
           camera={{ fov: CAM_FOV, position: [0, 0, 1400], near: 10, far: 4000 }}
         >
           <ExpanseScene

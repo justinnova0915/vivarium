@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import type { AudioAnalysis } from "../lib/tauri";
 import type { AudioGraph } from "./Instruments";
 
 const WIDTH = 264;
@@ -23,9 +24,11 @@ const TICKS: Array<{ label: string; pos: number; hot?: boolean; major?: boolean 
 
 export default function StereoMeters({
   graph,
+  analysis,
   s,
 }: {
   graph: React.MutableRefObject<AudioGraph | null>;
+  analysis?: React.MutableRefObject<AudioAnalysis | null>;
   s: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -166,11 +169,15 @@ export default function StereoMeters({
       g.setTransform(d, 0, 0, d, 0, 0);
       g.clearRect(0, 0, WIDTH, HEIGHT);
 
+      const nat = analysis?.current;
       const gr = graph.current;
       let targetL = 0;
       let targetR = 0;
 
-      if (gr) {
+      if (nat) {
+        targetL = toMeterPos(nat.level_l * 1.414);
+        targetR = toMeterPos(nat.level_r * 1.414);
+      } else if (gr) {
         const tL = new Uint8Array(gr.anL.fftSize);
         const tR = new Uint8Array(gr.anR.fftSize);
         gr.anL.getByteTimeDomainData(tL);
@@ -205,7 +212,7 @@ export default function StereoMeters({
 
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [graph]);
+  }, [graph, analysis]);
 
   return (
     <div className="read stereo-meters">

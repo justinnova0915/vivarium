@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useReducer, useRef } from "react";
 import type { Spin } from "../scene/Scene";
+import type { AudioAnalysis } from "../lib/tauri";
 import StereoMeters from "./Meters";
 
 export type AudioGraph = {
@@ -17,6 +18,7 @@ export const fmt = (s: number) => {
 export function Instruments(p: {
   audio: HTMLAudioElement;
   graph: React.MutableRefObject<AudioGraph | null>;
+  analysis?: React.MutableRefObject<AudioAnalysis | null>;
   spin: React.MutableRefObject<Spin>;
   bandFracs: number[];
   trackStartFrac: number;
@@ -28,7 +30,7 @@ export function Instruments(p: {
   h: number;
   s: number;
 }) {
-  const { audio, graph, bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur, onSeekReleaseFrac, R, w, h, s } = p;
+  const { audio, graph, analysis, bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur, onSeekReleaseFrac, R, w, h, s } = p;
   const [, tick] = useReducer((x: number) => x + 1, 0);
   const meter = useRef<HTMLCanvasElement>(null);
   const phase = useRef<HTMLCanvasElement>(null);
@@ -51,18 +53,19 @@ export function Instruments(p: {
       return g;
     };
     const loop = () => {
+      const nat = analysis?.current;
       const gr = graph.current;
       const an = gr?.an;
       const mg = fit(meter.current!, 112, 168);
       const pg = fit(phase.current!, 112, 112);
       const sg = fit(scope.current!, 240, 64);
 
-      const f = new Uint8Array(an ? an.frequencyBinCount : 0);
-      const t = new Uint8Array(an ? an.fftSize : 0);
-      const tL = new Uint8Array(gr ? gr.anL.fftSize : 0);
-      const tR = new Uint8Array(gr ? gr.anR.fftSize : 0);
+      const f = new Uint8Array(!nat && an ? an.frequencyBinCount : 0);
+      const t = new Uint8Array(!nat && an ? an.fftSize : 0);
+      const tL = new Uint8Array(!nat && gr ? gr.anL.fftSize : 0);
+      const tR = new Uint8Array(!nat && gr ? gr.anR.fftSize : 0);
 
-      if (an && gr) {
+      if (!nat && an && gr) {
         an.getByteFrequencyData(f);
         an.getByteTimeDomainData(t);
         gr.anL.getByteTimeDomainData(tL);
@@ -71,7 +74,9 @@ export function Instruments(p: {
 
       for (let b = 0; b < 16; b++) {
         let v = 0;
-        if (an) {
+        if (nat) {
+          v = nat.spectrum[b] ?? 0;
+        } else if (an) {
           const lo = Math.floor(2 * Math.pow(350, b / 16));
           const hi = Math.max(lo + 1, Math.floor(2 * Math.pow(350, (b + 1) / 16)));
           let sum = 0;
@@ -100,7 +105,20 @@ export function Instruments(p: {
       pg.stroke();
       pg.setLineDash([]);
 
-      if (gr && tL.length) {
+      if (nat && nat.wave_l.length) {
+        pg.strokeStyle = "rgba(23,23,22,.75)";
+        pg.lineWidth = 1;
+        pg.beginPath();
+        for (let i = 0; i < nat.wave_l.length; i++) {
+          const l = nat.wave_l[i];
+          const r = nat.wave_r[i] ?? l;
+          const x = 56 + (r - l) * 38;
+          const y = 56 - (r + l) * 38;
+          if (i === 0) pg.moveTo(x, y);
+          else pg.lineTo(x, y);
+        }
+        pg.stroke();
+      } else if (gr && tL.length) {
         pg.strokeStyle = "rgba(23,23,22,.75)";
         pg.lineWidth = 1;
         pg.beginPath();
@@ -127,7 +145,12 @@ export function Instruments(p: {
       sg.strokeStyle = "#171716";
       sg.beginPath();
       for (let x = 0; x < 240; x++) {
-        const v = an ? (t[Math.floor((x / 240) * t.length)] - 128) / 128 : 0;
+        let v = 0;
+        if (nat && nat.scope.length) {
+          v = nat.scope[x] ?? 0;
+        } else if (an && t.length) {
+          v = (t[Math.floor((x / 240) * t.length)] - 128) / 128;
+        }
         sg.lineTo(x, 32 - v * 30);
       }
       sg.stroke();
@@ -136,10 +159,11 @@ export function Instruments(p: {
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [graph]);
+  }, [graph, analysis]);
 
-  const dur = audio.duration || 0;
-  const el = audio.currentTime || 0;
+  const nat = analysis?.current;
+  const dur = nat ? nat.duration : (audio.duration || 0);
+  const el = nat ? nat.position : (audio.currentTime || 0);
   const trackFrac = dur ? Math.min(1, el / dur) : 0;
   const globalFrac = trackStartFrac + trackFrac * trackSpanFrac;
   const boundaryTicks = useMemo(
@@ -192,7 +216,7 @@ export function Instruments(p: {
           onPointerMove={(e) => e.buttons && seek(e)}
         />
       </svg>
-      <StereoMeters graph={graph} s={s} />
+      <StereoMeters graph={graph} analysis={analysis} s={s} />
       <div className="meters"><canvas ref={meter} style={{ width: 112, height: 168 }} /><span>Spectrum</span></div>
       <div className="phase"><canvas ref={phase} style={{ width: 112, height: 112 }} /><span>Phase (L/R)</span></div>
       <div className="scope"><canvas ref={scope} style={{ width: 240, height: 64 }} /><span>Waveform</span></div>

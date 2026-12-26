@@ -1,5 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+const IS_LINUX = /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
 
 export type RawTrack = {
   path: string;
@@ -32,6 +33,35 @@ export const importArt = (src: string) => invoke<string>("import_art", { src });
 export async function fileUrl(path: string, mime: string) {
   const f = browserFiles.get(path);
   if (f) return URL.createObjectURL(f);
+  if (IS_LINUX && mime.startsWith("audio/")) return convertFileSrc(path);
   const buf = await invoke<ArrayBuffer>("read_file", { path });
   return URL.createObjectURL(new Blob([buf], { type: mime }));
 }
+
+export type AudioState = {
+  playing: boolean;
+  position: number;
+  ended: boolean;
+};
+
+export const audioLoad = (path: string) => invoke<void>("audio_load", { path });
+export const audioPlay = () => invoke<void>("audio_play");
+export const audioPause = () => invoke<void>("audio_pause");
+export const audioSeek = (secs: number) => invoke<void>("audio_seek", { secs });
+export const audioStop = () => invoke<void>("audio_stop");
+export const audioState = () => invoke<AudioState>("audio_state");
+
+export type AudioAnalysis = {
+  playing: boolean;
+  position: number;
+  duration: number;
+  ended: boolean;
+  level_l: number;
+  level_r: number;
+  wave_l: number[];
+  wave_r: number[];
+  scope: number[];
+  spectrum: number[];
+};
+
+export const audioAnalysis = () => invoke<AudioAnalysis>("audio_analysis");

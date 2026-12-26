@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import type { AudioAnalysis } from "../lib/tauri";
 import "./Lyrics.css";
 
 export interface LyricLine {
@@ -15,6 +16,8 @@ export interface LyricsResult {
 
 interface LyricsProps {
   audio: HTMLAudioElement;
+  analysis?: React.MutableRefObject<AudioAnalysis | null>;
+  onSeek?: (secs: number) => void;
   path?: string;
   artist?: string;
   title?: string;
@@ -40,6 +43,8 @@ function findActiveIndex(lines: LyricLine[], timeMs: number): number {
 
 export default function Lyrics({
   audio,
+  analysis,
+  onSeek,
   path,
   artist = "",
   title = "",
@@ -91,14 +96,15 @@ export default function Lyrics({
     }
     let raf = 0;
     const tick = () => {
-      const nowMs = audio.currentTime * 1000 + nudgeMs + 100;
+      const posSec = analysis?.current ? analysis.current.position : audio.currentTime;
+      const nowMs = posSec * 1000 + nudgeMs + 100;
       const nextIdx = findActiveIndex(data.lines, nowMs);
       setActiveIdx((prev) => (prev === nextIdx ? prev : nextIdx));
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [audio, data, nudgeMs]);
+  }, [audio, analysis, data, nudgeMs]);
 
   useEffect(() => () => clearTimeout(manualTimer.current), []);
 
@@ -110,7 +116,9 @@ export default function Lyrics({
 
   const handleSeek = (timeMs: number) => {
     if (!Number.isFinite(timeMs)) return;
-    audio.currentTime = Math.max(0, timeMs / 1000);
+    const secs = Math.max(0, timeMs / 1000);
+    if (onSeek) onSeek(secs);
+    else audio.currentTime = secs;
   };
 
   const lines = data?.lines ?? [];

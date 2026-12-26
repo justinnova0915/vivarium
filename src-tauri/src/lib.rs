@@ -3,6 +3,7 @@ mod library;
 mod lyrics;
 mod press;
 mod watcher;
+mod audio;
 
 use std::{path::{self, PathBuf}, sync::Mutex};
 use tauri::{ipc::Response, AppHandle, Manager, State, Emitter};
@@ -186,6 +187,41 @@ async fn get_lyrics(
     .await)
 }
 
+#[tauri::command]
+fn audio_load(player: State<'_, audio::AudioPlayer>, path: String) {
+    player.load(path);
+}
+
+#[tauri::command]
+fn audio_play(player: State<'_, audio::AudioPlayer>) {
+    player.play();
+}
+
+#[tauri::command]
+fn audio_pause(player: State<'_, audio::AudioPlayer>) {
+    player.pause();
+}
+
+#[tauri::command]
+fn audio_seek(player: State<'_, audio::AudioPlayer>, secs: f64) {
+    player.seek(secs);
+}
+
+#[tauri::command]
+fn audio_stop(player: State<'_, audio::AudioPlayer>) {
+    player.stop();
+}
+
+#[tauri::command]
+fn audio_state(player: State<'_, audio::AudioPlayer>) -> audio::AudioState {
+    player.get_state()
+}
+
+#[tauri::command]
+fn audio_analysis(player: State<'_, audio::AudioPlayer>) -> audio::AudioAnalysis {
+    player.get_analysis()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -193,6 +229,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Allowed::default())
         .manage(watcher::LibWatcher(std::sync::Mutex::new(None)))
+        .manage(audio::AudioPlayer::new())
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let folders: Vec<PathBuf> = library_file(&app_handle).map(|file| library::load(&file).folders.into_iter().map(PathBuf::from).collect()).unwrap_or_default();
@@ -211,7 +248,14 @@ pub fn run() {
             fetch_art,
             import_art,
             get_lyrics,
-            press::press_start
+            press::press_start,
+            audio_load,
+            audio_play,
+            audio_pause,
+            audio_seek,
+            audio_stop,
+            audio_state,
+            audio_analysis
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
