@@ -39,6 +39,9 @@ export function Instruments(p: {
   const sRef = useRef(s);
   sRef.current = s;
 
+  const fpsFrames = useRef(0);
+  const fpsLast = useRef(performance.now());
+
   useEffect(() => {
     let raf = 0;
     const fit = (c: HTMLCanvasElement, cw: number, ch: number) => {
@@ -109,7 +112,8 @@ export function Instruments(p: {
         pg.strokeStyle = "rgba(23,23,22,.75)";
         pg.lineWidth = 1;
         pg.beginPath();
-        for (let i = 0; i < nat.wave_l.length; i++) {
+        const step = Math.max(1, Math.floor(nat.wave_l.length / 256));
+        for (let i = 0; i < nat.wave_l.length; i += step) {
           const l = nat.wave_l[i];
           const r = nat.wave_r[i] ?? l;
           const x = 56 + (r - l) * 38;
@@ -155,6 +159,15 @@ export function Instruments(p: {
       }
       sg.stroke();
       tick();
+
+      fpsFrames.current++;
+      const now = performance.now();
+      if (now - fpsLast.current >= 1000) {
+        console.log("Instruments FPS:", fpsFrames.current);
+        fpsFrames.current = 0;
+        fpsLast.current = now;
+      }
+
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);

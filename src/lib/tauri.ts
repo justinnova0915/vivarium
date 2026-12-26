@@ -58,10 +58,25 @@ export type AudioAnalysis = {
   ended: boolean;
   level_l: number;
   level_r: number;
-  wave_l: number[];
-  wave_r: number[];
-  scope: number[];
-  spectrum: number[];
+  wave_l: Float32Array;
+  wave_r: Float32Array;
+  scope: Float32Array;
+  spectrum: Float32Array;
 };
 
-export const audioAnalysis = () => invoke<AudioAnalysis>("audio_analysis");
+export const audioAnalysis = async (): Promise<AudioAnalysis> => {
+  const buf = await invoke<ArrayBuffer>("audio_analysis");
+  const f = new Float32Array(buf);
+  return {
+    playing: f[0] > 0.5,
+    position: f[1],
+    duration: f[2],
+    ended: f[3] > 0.5,
+    level_l: f[4],
+    level_r: f[5],
+    wave_l: f.subarray(6, 518),
+    wave_r: f.subarray(518, 1030),
+    scope: f.subarray(1030, 1270),
+    spectrum: f.subarray(1270, 1286),
+  };
+};

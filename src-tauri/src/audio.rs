@@ -46,6 +46,23 @@ pub struct AudioAnalysis {
     pub spectrum: Vec<f32>,
 }
 
+impl Default for AudioAnalysis {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            position: 0.0,
+            duration: 0.0,
+            ended: false,
+            level_l: 0.0,
+            level_r: 0.0,
+            wave_l: vec![0.0; LR_WIN],
+            wave_r: vec![0.0; LR_WIN],
+            scope: vec![0.0; 240],
+            spectrum: vec![0.0; 16],
+        }
+    }
+}
+
 struct SharedTap {
     ring_l: [f32; FFT_SIZE],
     ring_r: [f32; FFT_SIZE],
@@ -121,7 +138,7 @@ impl<S: Source<Item = f32>> Iterator for MeterSource<S> {
         self.ch_idx = (self.ch_idx + 1) % self.channels;
 
         if is_frame_end {
-            if let Ok(mut t) = self.tap.try_lock() {
+            if let Ok(mut t) = self.tap.lock() {
                 let i = t.idx;
                 t.ring_l[i] = self.cur_l;
                 t.ring_r[i] = self.cur_r;
@@ -173,12 +190,95 @@ fn build_blackman_window() -> [f32; FFT_SIZE] {
     w
 }
 
+fn compute_analysis(
+    st: &AudioState,
+    tap: &Arc<Mutex<SharedTap>>,
+    fft: &Arc<dyn Fft<f32>>,
+    window: &[f32; FFT_SIZE],
+    buf: &mut Vec<Complex<f32>>,
+) -> AudioAnalysis {
+    let (ring_l, ring_r, idx, level_l, level_r) = {
+        let t = tap.lock().unwrap();
+        (t.ring_l, t.ring_r, t.idx, t.level_l, t.level_r)
+    };
+
+    let mut wave_l = Vec::with_capacity(LR_WIN);
+    let mut wave_r = Vec::with_capacity(LR_WIN);
+    let lr_start = (idx + FFT_SIZE - LR_WIN) % FFT_SIZE;
+    for n in 0..LR_WIN {
+        let k = (lr_start + n) % FFT_SIZE;
+        wave_l.push(ring_l[k]);
+        wave_r.push(ring_r[k]);
+    }
+
+    buf.clear();
+    let mut mono = [0.0_f32; FFT_SIZE];
+    for n in 0..FFT_SIZE {
+        let k = (idx + n) % FFT_SIZE;
+        let m = 0.5 * (ring_l[k] + ring_r[k]);
+        mono[n] = m;
+        buf.push(Complex::new(m * window[n], 0.0));
+    }
+
+    let mut scope = Vec::with_capacity(240);
+    for x in 0..240 {
+        let i = (x * FFT_SIZE) / 240;
+        scope.push(if st.playing { mono[i] } else { 0.0 });
+    }
+
+    let mut spectrum = vec![0.0_f32; 16];
+    if st.playing {
+        fft.process(buf);
+        let inv_n = 1.0_f32 / (FFT_SIZE as f32);
+        let mut byte_bins = [0.0_f32; BINS];
+
+        let mut t = tap.lock().unwrap();
+        for k in 0..BINS {
+            let mag = buf[k].norm() * inv_n;
+            let smoothed = SMOOTHING * t.prev_mag[k] + (1.0 - SMOOTHING) * mag;
+            t.prev_mag[k] = smoothed;
+            let db = if smoothed > 0.0 {
+                20.0 * smoothed.log10()
+            } else {
+                MIN_DB
+            };
+            byte_bins[k] = ((db - MIN_DB) / (MAX_DB - MIN_DB)).clamp(0.0, 1.0);
+        }
+        drop(t);
+
+        for b in 0..16 {
+            let lo = (2.0_f32 * 350.0_f32.powf(b as f32 / 16.0)).floor() as usize;
+            let hi = (2.0_f32 * 350.0_f32.powf((b + 1) as f32 / 16.0))
+                .floor()
+                .max((lo + 1) as f32) as usize;
+            let lo = lo.min(BINS - 1);
+            let hi = hi.max(lo + 1).min(BINS);
+            let mut sum = 0.0_f32;
+            for k in lo..hi {
+                sum += byte_bins[k];
+            }
+            spectrum[b] = sum / (hi - lo) as f32;
+        }
+    }
+
+    AudioAnalysis {
+        playing: st.playing,
+        position: st.position,
+        duration: st.duration,
+        ended: st.ended,
+        level_l: if st.playing { level_l } else { 0.0 },
+        level_r: if st.playing { level_r } else { 0.0 },
+        wave_l,
+        wave_r,
+        scope,
+        spectrum,
+    }
+}
+
 pub struct AudioPlayer {
     tx: Sender<Cmd>,
     state: Arc<Mutex<AudioState>>,
-    tap: Arc<Mutex<SharedTap>>,
-    fft: Arc<dyn Fft<f32>>,
-    window: [f32; FFT_SIZE],
+    latest_analysis: Arc<Mutex<AudioAnalysis>>,
 }
 
 impl AudioPlayer {
@@ -190,8 +290,11 @@ impl AudioPlayer {
             duration: 0.0,
             ended: false,
         }));
+        let latest_analysis = Arc::new(Mutex::new(AudioAnalysis::default()));
         let tap = Arc::new(Mutex::new(SharedTap::default()));
+
         let state_bg = Arc::clone(&state);
+        let analysis_bg = Arc::clone(&latest_analysis);
         let tap_bg = Arc::clone(&tap);
 
         let mut planner = FftPlanner::<f32>::new();
@@ -204,6 +307,7 @@ impl AudioPlayer {
                 return;
             };
             let mut sink: Option<Sink> = None;
+            let mut fft_buf = Vec::with_capacity(FFT_SIZE);
 
             loop {
                 while let Ok(cmd) = rx.try_recv() {
@@ -275,29 +379,35 @@ impl AudioPlayer {
                     }
                 }
 
-                if let Some(s) = &sink {
+                let snapshot = {
                     let mut st = state_bg.lock().unwrap();
-                    if s.empty() {
-                        if st.playing {
-                            st.playing = false;
-                            st.ended = true;
+                    if let Some(s) = &sink {
+                        if s.empty() {
+                            if st.playing {
+                                st.playing = false;
+                                st.ended = true;
+                            }
+                        } else {
+                            st.position = s.get_pos().as_secs_f64();
+                            st.playing = !s.is_paused();
                         }
-                    } else {
-                        st.position = s.get_pos().as_secs_f64();
-                        st.playing = !s.is_paused();
                     }
+                    st.clone()
+                };
+
+                let analysis = compute_analysis(&snapshot, &tap_bg, &fft, &window, &mut fft_buf);
+                if let Ok(mut out) = analysis_bg.lock() {
+                    *out = analysis;
                 }
 
-                thread::sleep(Duration::from_millis(16));
+                thread::sleep(Duration::from_millis(2));
             }
         });
 
         Self {
             tx,
             state,
-            tap,
-            fft,
-            window,
+            latest_analysis,
         }
     }
 
@@ -326,85 +436,6 @@ impl AudioPlayer {
     }
 
     pub fn get_analysis(&self) -> AudioAnalysis {
-        let st = self.state.lock().unwrap().clone();
-        let (ring_l, ring_r, idx, level_l, level_r) = {
-            let t = self.tap.lock().unwrap();
-            (t.ring_l, t.ring_r, t.idx, t.level_l, t.level_r)
-        };
-
-        // Exact 512-sample L/R window for Phase vectorscope
-        let mut wave_l = Vec::with_capacity(LR_WIN);
-        let mut wave_r = Vec::with_capacity(LR_WIN);
-        let lr_start = (idx + FFT_SIZE - LR_WIN) % FFT_SIZE;
-        for n in 0..LR_WIN {
-            let k = (lr_start + n) % FFT_SIZE;
-            wave_l.push(ring_l[k]);
-            wave_r.push(ring_r[k]);
-        }
-
-        // Exact 2048-sample mono buffer for FFT & 240-pt oscilloscope
-        let mut buf = Vec::with_capacity(FFT_SIZE);
-        let mut mono = [0.0_f32; FFT_SIZE];
-        for n in 0..FFT_SIZE {
-            let k = (idx + n) % FFT_SIZE;
-            let m = 0.5 * (ring_l[k] + ring_r[k]);
-            mono[n] = m;
-            buf.push(Complex::new(m * self.window[n], 0.0));
-        }
-
-        let mut scope = Vec::with_capacity(240);
-        for x in 0..240 {
-            let i = (x * FFT_SIZE) / 240;
-            scope.push(if st.playing { mono[i] } else { 0.0 });
-        }
-
-        let mut spectrum = vec![0.0_f32; 16];
-        if st.playing {
-            self.fft.process(&mut buf);
-            let inv_n = 1.0_f32 / (FFT_SIZE as f32);
-            let mut byte_bins = [0.0_f32; BINS];
-
-            let mut t = self.tap.lock().unwrap();
-            for k in 0..BINS {
-                let mag = buf[k].norm() * inv_n;
-                let smoothed = SMOOTHING * t.prev_mag[k] + (1.0 - SMOOTHING) * mag;
-                t.prev_mag[k] = smoothed;
-                let db = if smoothed > 0.0 {
-                    20.0 * smoothed.log10()
-                } else {
-                    MIN_DB
-                };
-                let norm = ((db - MIN_DB) / (MAX_DB - MIN_DB)).clamp(0.0, 1.0);
-                byte_bins[k] = norm;
-            }
-            drop(t);
-
-            for b in 0..16 {
-                let lo = (2.0_f32 * 350.0_f32.powf(b as f32 / 16.0)).floor() as usize;
-                let hi = (2.0_f32 * 350.0_f32.powf((b + 1) as f32 / 16.0))
-                    .floor()
-                    .max((lo + 1) as f32) as usize;
-                let lo = lo.min(BINS - 1);
-                let hi = hi.max(lo + 1).min(BINS);
-                let mut sum = 0.0_f32;
-                for k in lo..hi {
-                    sum += byte_bins[k];
-                }
-                spectrum[b] = sum / (hi - lo) as f32;
-            }
-        }
-
-        AudioAnalysis {
-            playing: st.playing,
-            position: st.position,
-            duration: st.duration,
-            ended: st.ended,
-            level_l: if st.playing { level_l } else { 0.0 },
-            level_r: if st.playing { level_r } else { 0.0 },
-            wave_l,
-            wave_r,
-            scope,
-            spectrum,
-        }
+        self.latest_analysis.lock().unwrap().clone()
     }
 }

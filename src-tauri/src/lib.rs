@@ -218,8 +218,25 @@ fn audio_state(player: State<'_, audio::AudioPlayer>) -> audio::AudioState {
 }
 
 #[tauri::command]
-fn audio_analysis(player: State<'_, audio::AudioPlayer>) -> audio::AudioAnalysis {
-    player.get_analysis()
+fn audio_analysis(player: State<'_, audio::AudioPlayer>) -> tauri::ipc::Response {
+    let a = player.get_analysis();
+    // Header (6 f32s): playing, position, duration, ended, level_l, level_r
+    // Followed by: wave_l (512), wave_r (512), scope (240), spectrum (16)
+    let mut out = Vec::with_capacity((6 + 512 + 512 + 240 + 16) * 4);
+    let mut push_f32 = |v: f32| out.extend_from_slice(&v.to_le_bytes());
+
+    push_f32(if a.playing { 1.0 } else { 0.0 });
+    push_f32(a.position as f32);
+    push_f32(a.duration as f32);
+    push_f32(if a.ended { 1.0 } else { 0.0 });
+    push_f32(a.level_l);
+    push_f32(a.level_r);
+    for &v in &a.wave_l { push_f32(v); }
+    for &v in &a.wave_r { push_f32(v); }
+    for &v in &a.scope { push_f32(v); }
+    for &v in &a.spectrum { push_f32(v); }
+
+    tauri::ipc::Response::new(out)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
