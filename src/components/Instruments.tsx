@@ -19,6 +19,7 @@ export function Instruments(p: {
   audio: HTMLAudioElement;
   graph: React.MutableRefObject<AudioGraph | null>;
   analysis?: React.MutableRefObject<AudioAnalysis | null>;
+  active?: boolean;
   spin: React.MutableRefObject<Spin>;
   bandFracs: number[];
   trackStartFrac: number;
@@ -30,7 +31,21 @@ export function Instruments(p: {
   h: number;
   s: number;
 }) {
-  const { audio, graph, analysis, bandFracs, trackStartFrac, trackSpanFrac, releaseTotalDur, onSeekReleaseFrac, R, w, h, s } = p;
+  const {
+    audio,
+    graph,
+    analysis,
+    active = true,
+    bandFracs,
+    trackStartFrac,
+    trackSpanFrac,
+    releaseTotalDur,
+    onSeekReleaseFrac,
+    R,
+    w,
+    h,
+    s,
+  } = p;
   const [, tick] = useReducer((x: number) => x + 1, 0);
   const meter = useRef<HTMLCanvasElement>(null);
   const phase = useRef<HTMLCanvasElement>(null);
@@ -39,8 +54,6 @@ export function Instruments(p: {
   const sRef = useRef(s);
   sRef.current = s;
   const lastTick = useRef(0);
-  const fpsFrames = useRef(0);
-  const fpsLast = useRef(performance.now());
 
   useEffect(() => {
     let raf = 0;
@@ -55,38 +68,44 @@ export function Instruments(p: {
       g.clearRect(0, 0, cw, ch);
       return g;
     };
-    const loop = () => {
+
+    const drawFrame = () => {
+      if (!meter.current || !phase.current || !scope.current) return false;
       const nat = analysis?.current;
       const gr = graph.current;
       const an = gr?.an;
-      const mg = fit(meter.current!, 112, 168);
-      const pg = fit(phase.current!, 112, 112);
-      const sg = fit(scope.current!, 240, 64);
+      const mg = fit(meter.current, 112, 168);
+      const pg = fit(phase.current, 112, 112);
+      const sg = fit(scope.current, 240, 64);
 
-      const f = new Uint8Array(!nat && an ? an.frequencyBinCount : 0);
-      const t = new Uint8Array(!nat && an ? an.fftSize : 0);
-      const tL = new Uint8Array(!nat && gr ? gr.anL.fftSize : 0);
-      const tR = new Uint8Array(!nat && gr ? gr.anR.fftSize : 0);
+      const f = new Uint8Array(active && !nat && an ? an.frequencyBinCount : 0);
+      const t = new Uint8Array(active && !nat && an ? an.fftSize : 0);
+      const tL = new Uint8Array(active && !nat && gr ? gr.anL.fftSize : 0);
+      const tR = new Uint8Array(active && !nat && gr ? gr.anR.fftSize : 0);
 
-      if (!nat && an && gr) {
+      if (active && !nat && an && gr) {
         an.getByteFrequencyData(f);
         an.getByteTimeDomainData(t);
         gr.anL.getByteTimeDomainData(tL);
         gr.anR.getByteTimeDomainData(tR);
       }
 
+      let anyLit = false;
       for (let b = 0; b < 16; b++) {
         let v = 0;
-        if (nat) {
-          v = nat.spectrum[b] ?? 0;
-        } else if (an) {
-          const lo = Math.floor(2 * Math.pow(350, b / 16));
-          const hi = Math.max(lo + 1, Math.floor(2 * Math.pow(350, (b + 1) / 16)));
-          let sum = 0;
-          for (let i = lo; i < hi; i++) sum += f[i];
-          v = sum / (hi - lo) / 255;
+        if (active) {
+          if (nat) {
+            v = nat.spectrum[b] ?? 0;
+          } else if (an) {
+            const lo = Math.floor(2 * Math.pow(350, b / 16));
+            const hi = Math.max(lo + 1, Math.floor(2 * Math.pow(350, (b + 1) / 16)));
+            let sum = 0;
+            for (let i = lo; i < hi; i++) sum += f[i];
+            v = sum / (hi - lo) / 255;
+          }
         }
         lv.current[b] = Math.max(v, lv.current[b] - 0.025);
+        if (lv.current[b] > 0) anyLit = true;
         const lit = Math.round(Math.pow(lv.current[b], 1.4) * 24);
         for (let k = 0; k < 24; k++) {
           mg.fillStyle = k < lit ? (k >= 21 ? "#ff4f1f" : "#171716") : "rgba(23,23,22,.12)";
@@ -108,7 +127,7 @@ export function Instruments(p: {
       pg.stroke();
       pg.setLineDash([]);
 
-      if (nat && nat.wave_l.length) {
+      if (active && nat && nat.wave_l.length) {
         pg.strokeStyle = "rgba(23,23,22,.75)";
         pg.lineWidth = 1;
         pg.beginPath();
@@ -122,7 +141,7 @@ export function Instruments(p: {
           else pg.lineTo(x, y);
         }
         pg.stroke();
-      } else if (gr && tL.length) {
+      } else if (active && gr && tL.length) {
         pg.strokeStyle = "rgba(23,23,22,.75)";
         pg.lineWidth = 1;
         pg.beginPath();
@@ -150,33 +169,37 @@ export function Instruments(p: {
       sg.beginPath();
       for (let x = 0; x < 240; x++) {
         let v = 0;
-        if (nat && nat.scope.length) {
-          v = nat.scope[x] ?? 0;
-        } else if (an && t.length) {
-          v = (t[Math.floor((x / 240) * t.length)] - 128) / 128;
+        if (active) {
+          if (nat && nat.scope.length) {
+            v = nat.scope[x] ?? 0;
+          } else if (an && t.length) {
+            v = (t[Math.floor((x / 240) * t.length)] - 128) / 128;
+          }
         }
         sg.lineTo(x, 32 - v * 30);
       }
       sg.stroke();
 
-      const now = performance.now();
-      if (now - lastTick.current >= 100) {
-        lastTick.current = now;
-        tick();
+      if (active) {
+        const now = performance.now();
+        if (now - lastTick.current >= 100) {
+          lastTick.current = now;
+          tick();
+        }
       }
 
-      fpsFrames.current++;
-      if (now - fpsLast.current >= 1000) {
-        console.log("Instruments FPS:", fpsFrames.current);
-        fpsFrames.current = 0;
-        fpsLast.current = now;
-      }
-
-      raf = requestAnimationFrame(loop);
+      return active || anyLit;
     };
-    raf = requestAnimationFrame(loop);
+
+    const loop = () => {
+      if (drawFrame()) {
+        raf = requestAnimationFrame(loop);
+      }
+    };
+
+    loop();
     return () => cancelAnimationFrame(raf);
-  }, [graph, analysis]);
+  }, [graph, analysis, active, s]);
 
   const nat = analysis?.current;
   const dur = nat ? nat.duration : (audio.duration || 0);
@@ -233,7 +256,7 @@ export function Instruments(p: {
           onPointerMove={(e) => e.buttons && seek(e)}
         />
       </svg>
-      <StereoMeters graph={graph} analysis={analysis} s={s} />
+      <StereoMeters graph={graph} analysis={analysis} active={active} s={s} />
       <div className="meters"><canvas ref={meter} style={{ width: 112, height: 168 }} /><span>Spectrum</span></div>
       <div className="phase"><canvas ref={phase} style={{ width: 112, height: 112 }} /><span>Phase (L/R)</span></div>
       <div className="scope"><canvas ref={scope} style={{ width: 240, height: 64 }} /><span>Waveform</span></div>

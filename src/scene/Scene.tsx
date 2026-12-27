@@ -95,8 +95,12 @@ type WorldProps = {
 const EXIT_DUR = 0.85; // matches EXIT_LISTEN_MS in App.tsx
 
 function CameraRig({ away = false, hudRef }: { away?: boolean; hudRef?: React.RefObject<HTMLDivElement | null> }) {
-  const { camera, size } = useThree();
+  const { camera, size, invalidate } = useThree();
   const prog = useRef(0);
+
+  useEffect(() => {
+    invalidate();
+  }, [away, size.width, size.height, invalidate]);
 
   useFrame((_, dtRaw) => {
     const dt = Math.min(dtRaw, 0.05);
@@ -207,6 +211,7 @@ function Deck({
   title,
   onSeated,
 }: WorldProps & { R: number }) {
+  const { invalidate } = useThree();
   const plat = useRef<THREE.Group>(null!);
   const lift = useRef<THREE.Group>(null!);
   const rot = useRef<THREE.Group>(null!);
@@ -231,6 +236,10 @@ function Deck({
     pTex.dispose();
   }, [sheen, pTex]);
   useEffect(() => () => txtTex.dispose(), [txtTex]);
+
+  useEffect(() => {
+    invalidate();
+  }, [trackKey, instantSeatKey, bandSig, artTex, txtTex, playing, invalidate]);
 
   const Rd = R * 0.9;
   const platR = R * 0.985;

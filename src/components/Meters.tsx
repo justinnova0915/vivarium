@@ -25,10 +25,12 @@ const TICKS: Array<{ label: string; pos: number; hot?: boolean; major?: boolean 
 export default function StereoMeters({
   graph,
   analysis,
+  active = true,
   s,
 }: {
   graph: React.MutableRefObject<AudioGraph | null>;
   analysis?: React.MutableRefObject<AudioAnalysis | null>;
+  active?: boolean;
   s: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -154,12 +156,9 @@ export default function StereoMeters({
       g.fill();
     };
 
-    const loop = () => {
+    const drawFrame = () => {
       const c = canvasRef.current;
-      if (!c) {
-        raf = requestAnimationFrame(loop);
-        return;
-      }
+      if (!c) return false;
       const d = (devicePixelRatio || 1) * sRef.current;
       if (c.width !== Math.round(WIDTH * d)) {
         c.width = Math.round(WIDTH * d);
@@ -174,20 +173,24 @@ export default function StereoMeters({
       let targetL = 0;
       let targetR = 0;
 
-      if (nat) {
-        targetL = toMeterPos(nat.level_l * 1.414);
-        targetR = toMeterPos(nat.level_r * 1.414);
-      } else if (gr) {
-        const tL = new Uint8Array(gr.anL.fftSize);
-        const tR = new Uint8Array(gr.anR.fftSize);
-        gr.anL.getByteTimeDomainData(tL);
-        gr.anR.getByteTimeDomainData(tR);
-        targetL = toMeterPos(rms(tL) * 1.414);
-        targetR = toMeterPos(rms(tR) * 1.414);
+      if (active) {
+        if (nat) {
+          targetL = toMeterPos(nat.level_l * 1.414);
+          targetR = toMeterPos(nat.level_r * 1.414);
+        } else if (gr) {
+          const tL = new Uint8Array(gr.anL.fftSize);
+          const tR = new Uint8Array(gr.anR.fftSize);
+          gr.anL.getByteTimeDomainData(tL);
+          gr.anR.getByteTimeDomainData(tR);
+          targetL = toMeterPos(rms(tL) * 1.414);
+          targetR = toMeterPos(rms(tR) * 1.414);
+        }
       }
 
       lvL.current += (targetL - lvL.current) * (targetL > lvL.current ? 0.35 : 0.12);
       lvR.current += (targetR - lvR.current) * (targetR > lvR.current ? 0.35 : 0.12);
+      if (!active && lvL.current < 0.002) lvL.current = 0;
+      if (!active && lvR.current < 0.002) lvR.current = 0;
 
       const now = performance.now();
       if (lvL.current >= pkL.current) {
@@ -207,12 +210,18 @@ export default function StereoMeters({
       drawDial(g, 0, "L", lvL.current, pkL.current);
       drawDial(g, DIAL_W + DIAL_GAP, "R", lvR.current, pkR.current);
 
-      raf = requestAnimationFrame(loop);
+      return active || lvL.current > 0 || lvR.current > 0 || pkL.current > 0 || pkR.current > 0;
     };
 
-    raf = requestAnimationFrame(loop);
+    const loop = () => {
+      if (drawFrame()) {
+        raf = requestAnimationFrame(loop);
+      }
+    };
+
+    loop();
     return () => cancelAnimationFrame(raf);
-  }, [graph, analysis]);
+  }, [graph, analysis, active, s]);
 
   return (
     <div className="read stereo-meters">

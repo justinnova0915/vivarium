@@ -98,6 +98,7 @@ export default function App() {
   const [trackIdx, setTrackIdx] = useState(0);
   const [nonce, setNonce] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [focused, setFocused] = useState(() => document.hasFocus() && !document.hidden);
   const [view, setView] = useState<"listen" | "library">("listen");
   const [phase, setPhase] = useState<ViewPhase>("listen");
   const [tray, setTray] = useState(false);
@@ -131,10 +132,29 @@ export default function App() {
   const nextRef = useRef<() => void>(() => {});
 
   useEffect(() => {
-    if (!IS_LINUX) return;
+    const update = () => setFocused(document.hasFocus() && !document.hidden);
+    window.addEventListener("focus", update);
+    window.addEventListener("blur", update);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.removeEventListener("focus", update);
+      window.removeEventListener("blur", update);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!IS_LINUX || !playing) return;
     let raf = 0;
+    let timer = 0;
     let alive = true;
     let inFlight = false;
+
+    const schedule = () => {
+      if (!alive) return;
+      if (focused) raf = requestAnimationFrame(poll);
+      else timer = window.setTimeout(poll, 250);
+    };
 
     const poll = () => {
       if (!alive) return;
@@ -161,15 +181,16 @@ export default function App() {
             inFlight = false;
           });
       }
-      raf = requestAnimationFrame(poll);
+      schedule();
     };
 
-    raf = requestAnimationFrame(poll);
+    schedule();
     return () => {
       alive = false;
       cancelAnimationFrame(raf);
+      clearTimeout(timer);
     };
-  }, []);
+  }, [playing, focused]);
 
   const graph = useRef<AudioGraph | null>(null);
   const spin = useRef<Spin>({ angle: 0, speed: 0, scrubbing: false });
@@ -1260,7 +1281,7 @@ export default function App() {
         style={{ display: hideListen ? "none" : undefined }}
       >
         <Scene
-          active={!hideListen && !bgPaused}
+          active={!hideListen && !bgPaused && (playing || phase !== "listen" || Boolean(transfer) || Boolean(pendingItemId))}
           away={!prefersReducedMotion() && (phase === "exit-listen" || hideListen)}
           hudRef={hudRef}
           spin={spin}
@@ -1313,6 +1334,7 @@ export default function App() {
           <Lyrics
             audio={audio}
             analysis={IS_LINUX ? analysisRef : undefined}
+            active={playing && focused}
             onSeek={
               IS_LINUX
                 ? (secs) => {
@@ -1338,6 +1360,7 @@ export default function App() {
             audio={audio}
             graph={graph}
             analysis={IS_LINUX ? analysisRef : undefined}
+            active={playing && focused}
             spin={spin}
             bandFracs={bandFracs}
             trackStartFrac={trackStartFrac}

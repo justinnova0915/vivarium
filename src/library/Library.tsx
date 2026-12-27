@@ -10,8 +10,6 @@ import { LibraryBar } from "./LibraryBar";
 import { computeGridLayout, SLEEVE_SIZE, SLEEVE_GAP } from "./layout";
 import type { LibraryRelease, SleeveSlot, SortKey } from "./types";
 
-const IS_LINUX = /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
-
 const CARD_T = 1.0;
 const CAVITY = 2.0;
 const WALL_W = 2.0;
@@ -29,6 +27,10 @@ const SLEEVE_STAGGER = 0.055;
 const SLEEVE_FLY_DUR = 0.55;
 const GRID_FADE_START = 0.42;
 const GRID_FADE_DUR = 0.42;
+
+const STEP = SLEEVE_SIZE + SLEEVE_GAP;
+const CULL_MARGIN = STEP * 2.2;
+const TEX_CACHE_MAX = 240;
 
 type SleeveMotion = {
   x: number;
@@ -56,6 +58,102 @@ type DragState = {
   autoOpenedQueue: boolean;
 };
 
+function touchCache<V extends THREE.Texture>(map: Map<string, V>, key: string, val: V) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > TEX_CACHE_MAX) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.get(oldestKey)?.dispose();
+      map.delete(oldestKey);
+    }
+  }
+}
+
+const labelTexCache = new Map<string, THREE.CanvasTexture>();
+const coverTexCache = new Map<string, THREE.CanvasTexture>();
+const imageCache = new Map<string, HTMLImageElement>();
+
+function getOrCreateLabelTex(index: number, title: string, artist: string): THREE.CanvasTexture {
+  const cacheKey = `${index}:${title}:${artist}`;
+  const existing = labelTexCache.get(cacheKey);
+  if (existing) {
+    touchCache(labelTexCache, cacheKey, existing);
+    return existing;
+  }
+
+  const S = 1.5;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(STEP * S);
+  canvas.height = Math.round(STEP * S);
+  const g = canvas.getContext("2d")!;
+  g.setTransform(S, 0, 0, S, 0, 0);
+  g.clearRect(0, 0, STEP, STEP);
+
+  const pad = SLEEVE_GAP / 2;
+  const idxStr = String(index + 1).padStart(2, "0");
+
+  g.fillStyle = "rgba(23, 23, 22, 0.42)";
+  g.font = "600 10px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
+  g.textBaseline = "bottom";
+  g.fillText(idxStr, pad, pad - 8);
+
+  const capY = pad + SLEEVE_SIZE + 14;
+  g.textBaseline = "top";
+  g.fillStyle = "rgba(23, 23, 22, 0.85)";
+  g.font = "600 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
+  const t = title.length > 28 ? title.slice(0, 27) + "…" : title;
+  g.fillText(t.toUpperCase(), pad, capY);
+
+  g.fillStyle = "rgba(23, 23, 22, 0.48)";
+  g.font = "400 10px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
+  const a = artist.length > 30 ? artist.slice(0, 29) + "…" : artist;
+  g.fillText(a, pad, capY + 14);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  touchCache(labelTexCache, cacheKey, tex);
+  return tex;
+}
+
+function getOrCreateCoverTex(
+  key: string,
+  title: string,
+  img: HTMLImageElement | null,
+  hovered: boolean
+): THREE.CanvasTexture {
+  const cacheKey = `${key}:${img ? "img" : "txt"}:${hovered ? 1 : 0}`;
+  const existing = coverTexCache.get(cacheKey);
+  if (existing) {
+    touchCache(coverTexCache, cacheKey, existing);
+    return existing;
+  }
+
+  const S = 1.5;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(SLEEVE_SIZE * S);
+  canvas.height = Math.round(SLEEVE_SIZE * S);
+  const g = canvas.getContext("2d")!;
+  g.setTransform(S, 0, 0, S, 0, 0);
+  drawCroppedArt(g, img, title, SLEEVE_SIZE, {
+    font: "'Helvetica Neue', Helvetica, Arial, sans-serif",
+    alpha: 0.16,
+  });
+  g.strokeStyle = hovered ? "#171716" : "rgba(23,23,22,0.28)";
+  g.lineWidth = hovered ? 3 : 1.5;
+  const inset = g.lineWidth / 2;
+  g.strokeRect(inset, inset, SLEEVE_SIZE - g.lineWidth, SLEEVE_SIZE - g.lineWidth);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  touchCache(coverTexCache, cacheKey, tex);
+  return tex;
+}
+
 function makeGrooveTex() {
   const c = document.createElement("canvas");
   c.width = c.height = 512;
@@ -81,15 +179,14 @@ function makeGrooveTex() {
 }
 
 function makeGridTex() {
-  const step = SLEEVE_SIZE + SLEEVE_GAP;
   const c = document.createElement("canvas");
-  c.width = c.height = step;
+  c.width = c.height = STEP;
   const g = c.getContext("2d")!;
-  g.clearRect(0, 0, step, step);
+  g.clearRect(0, 0, STEP, STEP);
 
   g.strokeStyle = "rgba(23, 23, 22, 0.055)";
   g.lineWidth = 1;
-  g.strokeRect(0.5, 0.5, step - 1, step - 1);
+  g.strokeRect(0.5, 0.5, STEP - 1, STEP - 1);
 
   g.strokeStyle = "rgba(23, 23, 22, 0.24)";
   g.lineWidth = 1.2;
@@ -120,53 +217,16 @@ function SlotLabel({
   y: number;
   visible: boolean;
 }) {
-  const step = SLEEVE_SIZE + SLEEVE_GAP;
-  const canvas = useMemo(() => document.createElement("canvas"), []);
-  const tex = useMemo(() => {
-    const t = new THREE.CanvasTexture(canvas);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    return t;
-  }, [canvas]);
-
-  useEffect(() => () => tex.dispose(), [tex]);
-
-  useEffect(() => {
-    const S = 2;
-    canvas.width = step * S;
-    canvas.height = step * S;
-    const g = canvas.getContext("2d")!;
-    g.setTransform(S, 0, 0, S, 0, 0);
-    g.clearRect(0, 0, step, step);
-
-    const pad = SLEEVE_GAP / 2;
-    const idxStr = String(index + 1).padStart(2, "0");
-
-    g.fillStyle = "rgba(23, 23, 22, 0.42)";
-    g.font = "600 10px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
-    g.textBaseline = "bottom";
-    g.fillText(idxStr, pad, pad - 8);
-
-    const capY = pad + SLEEVE_SIZE + 14;
-    g.textBaseline = "top";
-    g.fillStyle = "rgba(23, 23, 22, 0.85)";
-    g.font = "600 11px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
-    const title = release.title.length > 28 ? release.title.slice(0, 27) + "…" : release.title;
-    g.fillText(title.toUpperCase(), pad, capY);
-
-    g.fillStyle = "rgba(23, 23, 22, 0.48)";
-    g.font = "400 10px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
-    const artist = release.artist.length > 30 ? release.artist.slice(0, 29) + "…" : release.artist;
-    g.fillText(artist, pad, capY + 14);
-
-    tex.needsUpdate = true;
-  }, [canvas, tex, step, index, release.title, release.artist]);
+  const tex = useMemo(
+    () => getOrCreateLabelTex(index, release.title, release.artist),
+    [index, release.title, release.artist]
+  );
 
   if (!visible) return null;
 
   return (
     <mesh position={[x, y, FLOOR_Z + 0.15]} raycast={NO_RAYCAST}>
-      <planeGeometry args={[step, step]} />
+      <planeGeometry args={[STEP, STEP]} />
       <meshBasicMaterial map={tex} transparent depthWrite={false} />
     </mesh>
   );
@@ -197,12 +257,19 @@ function ExpanseSleeve({
 }) {
   const { invalidate } = useThree();
   const { release } = slot;
-  const [img, setImg] = useState<HTMLImageElement | null>(null);
+  const [img, setImg] = useState<HTMLImageElement | null>(() =>
+    release.coverUrl ? imageCache.get(release.coverUrl) ?? null : null
+  );
 
   useEffect(() => {
     const url = release.coverUrl;
     if (!url) {
       setImg(null);
+      return;
+    }
+    const cached = imageCache.get(url);
+    if (cached) {
+      setImg(cached);
       return;
     }
     let dead = false;
@@ -217,6 +284,7 @@ function ExpanseSleeve({
     }
     el.onload = () => {
       if (!dead) {
+        imageCache.set(url, el);
         registerImage(url, el);
         setImg(el);
       }
@@ -225,33 +293,14 @@ function ExpanseSleeve({
     return () => { dead = true; };
   }, [release.coverUrl]);
 
-  const coverCanvas = useMemo(() => document.createElement("canvas"), []);
-  const coverTex = useMemo(() => {
-    const t = new THREE.CanvasTexture(coverCanvas);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    return t;
-  }, [coverCanvas]);
-
-  useEffect(() => () => coverTex.dispose(), [coverTex]);
+  const coverTex = useMemo(
+    () => getOrCreateCoverTex(release.key, release.title, img, hovered),
+    [release.key, release.title, img, hovered]
+  );
 
   useEffect(() => {
-    const S = 2;
-    coverCanvas.width = SLEEVE_SIZE * S;
-    coverCanvas.height = SLEEVE_SIZE * S;
-    const g = coverCanvas.getContext("2d")!;
-    g.setTransform(S, 0, 0, S, 0, 0);
-    drawCroppedArt(g, img, release.title, SLEEVE_SIZE, {
-      font: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-      alpha: 0.16,
-    });
-    g.strokeStyle = hovered ? "#171716" : "rgba(23,23,22,0.28)";
-    g.lineWidth = hovered ? 3 : 1.5;
-    const inset = g.lineWidth / 2;
-    g.strokeRect(inset, inset, SLEEVE_SIZE - g.lineWidth, SLEEVE_SIZE - g.lineWidth);
-    coverTex.needsUpdate = true;
     invalidate();
-  }, [coverCanvas, coverTex, img, release.title, hovered, invalidate]);
+  }, [coverTex, invalidate]);
 
   return (
     <group
@@ -303,11 +352,13 @@ function ExpanseScene({
   scrollRef,
   targetScrollRef,
   mouseRef,
+  invalidateRef,
   hoveredKey,
   inspectedKey,
   hideInspected,
   queueOpen,
   inView,
+  paused,
   draggedKey,
   onPortalDrag,
   onToggleQueue,
@@ -320,11 +371,13 @@ function ExpanseScene({
   scrollRef: React.MutableRefObject<{ x: number; y: number }>;
   targetScrollRef: React.MutableRefObject<{ x: number; y: number }>;
   mouseRef: React.MutableRefObject<{ nx: number; ny: number }>;
+  invalidateRef: React.MutableRefObject<() => void>;
   hoveredKey: string | null;
   inspectedKey: string | null;
   hideInspected: boolean;
   queueOpen: boolean;
   inView: boolean;
+  paused: boolean;
   draggedKey: string | null;
   onPortalDrag: (d: PortalDrag | null) => void;
   onToggleQueue: () => void;
@@ -333,7 +386,7 @@ function ExpanseScene({
   onInspect: (slot: SleeveSlot, origin?: InspectOrigin) => void;
   originGetterRef?: React.MutableRefObject<((key: string) => InspectOrigin | null) | null>;
 }) {
-  const { size, camera, gl, scene } = useThree();
+  const { size, camera, gl, scene, invalidate } = useThree();
   const groupRefs = useRef(new Map<string, THREE.Group | null>());
   const discRefs = useRef(new Map<string, THREE.Mesh | null>());
   const motionMap = useRef(new Map<string, SleeveMotion>());
@@ -357,6 +410,19 @@ function ExpanseScene({
   const tmpC = useMemo(() => new THREE.Vector3(), []);
   const tmpE = useMemo(() => new THREE.Vector3(), []);
 
+  const [cullOrigin, setCullOrigin] = useState({ cx: 0, cy: 0 });
+  const cullOriginRef = useRef(cullOrigin);
+  cullOriginRef.current = cullOrigin;
+
+  useEffect(() => {
+    invalidateRef.current = invalidate;
+    return () => { invalidateRef.current = () => {}; };
+  }, [invalidate, invalidateRef]);
+
+  useEffect(() => {
+    invalidate();
+  }, [inView, hoveredKey, inspectedKey, hideInspected, draggedKey, slots, size.width, size.height, invalidate]);
+
   useEffect(() => {
     const light = lightRef.current;
     if (!light) return;
@@ -377,7 +443,8 @@ function ExpanseScene({
   useEffect(() => {
     camera.position.z = camZ;
     camera.updateProjectionMatrix();
-  }, [camera, camZ]);
+    invalidate();
+  }, [camera, camZ, invalidate]);
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -402,6 +469,7 @@ function ExpanseScene({
           y: e.clientY,
           overQueue,
         });
+        invalidate();
       }
     };
 
@@ -433,6 +501,7 @@ function ExpanseScene({
       d.dragging = false;
       d.autoOpenedQueue = false;
       onPortalDrag(null);
+      invalidate();
     };
 
     window.addEventListener("pointermove", onMove);
@@ -442,7 +511,7 @@ function ExpanseScene({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [size.width, queueOpen, onToggleQueue, onDropToQueue, onPortalDrag]);
+  }, [size.width, queueOpen, onToggleQueue, onDropToQueue, onPortalDrag, invalidate]);
 
   const toWorld = useCallback(
     (slot: SleeveSlot) => ({
@@ -452,12 +521,32 @@ function ExpanseScene({
     [size.width, size.height]
   );
 
-  const step = SLEEVE_SIZE + SLEEVE_GAP;
+  const visibleSlots = useMemo(() => {
+    const viewX = cullOrigin.cx * STEP;
+    const viewY = cullOrigin.cy * STEP;
+    const minX = viewX - CULL_MARGIN;
+    const maxX = viewX + size.width + CULL_MARGIN;
+    const minY = viewY - CULL_MARGIN;
+    const maxY = viewY + size.height + CULL_MARGIN;
+
+    return slots.filter((s) => {
+      const k = s.release.key;
+      if (k === hoveredKey || k === inspectedKey || k === draggedKey) return true;
+      if (!s.matched) return false;
+      return (
+        s.x + SLEEVE_SIZE >= minX &&
+        s.x <= maxX &&
+        s.y + SLEEVE_SIZE >= minY &&
+        s.y <= maxY
+      );
+    });
+  }, [slots, cullOrigin.cx, cullOrigin.cy, size.width, size.height, hoveredKey, inspectedKey, draggedKey]);
+
   const gridOrigin = useMemo(() => {
     if (!slots.length) return { x: 0, y: 0 };
     const c = toWorld(slots[0]);
-    return { x: c.x + step / 2, y: c.y + step / 2 };
-  }, [slots, toWorld, step]);
+    return { x: c.x + STEP / 2, y: c.y + STEP / 2 };
+  }, [slots, toWorld]);
 
   const measureOrigin = useCallback(
     (key: string): InspectOrigin | undefined => {
@@ -502,13 +591,30 @@ function ExpanseScene({
   }, [originGetterRef, measureOrigin]);
 
   useFrame((_, dtRaw) => {
+    if (paused) return;
     const dt = Math.min(dtRaw, 0.05);
     const k = Math.min(1, dt * 11);
     const { nx: mx, ny: my } = mouseRef.current;
+    let needsMore = false;
 
     const scrollK = 1 - Math.exp(-10 * dt);
-    scrollRef.current.x += (targetScrollRef.current.x - scrollRef.current.x) * scrollK;
-    scrollRef.current.y += (targetScrollRef.current.y - scrollRef.current.y) * scrollK;
+    const dScrollX = targetScrollRef.current.x - scrollRef.current.x;
+    const dScrollY = targetScrollRef.current.y - scrollRef.current.y;
+    if (Math.abs(dScrollX) > 0.25 || Math.abs(dScrollY) > 0.25) {
+      scrollRef.current.x += dScrollX * scrollK;
+      scrollRef.current.y += dScrollY * scrollK;
+      needsMore = true;
+    } else {
+      scrollRef.current.x = targetScrollRef.current.x;
+      scrollRef.current.y = targetScrollRef.current.y;
+    }
+
+    const nextCx = Math.round(scrollRef.current.x / STEP);
+    const nextCy = Math.round(scrollRef.current.y / STEP);
+    if (nextCx !== cullOriginRef.current.cx || nextCy !== cullOriginRef.current.cy) {
+      setCullOrigin({ cx: nextCx, cy: nextCy });
+      needsMore = true;
+    }
 
     if (inView && !prevInView.current) {
       enterClock.current = 0;
@@ -516,7 +622,10 @@ function ExpanseScene({
     prevInView.current = inView;
 
     if (inView) {
-      enterClock.current = Math.min(enterClock.current + dt, 10);
+      if (enterClock.current < 1.35) {
+        enterClock.current = Math.min(enterClock.current + dt, 10);
+        needsMore = true;
+      }
     } else {
       enterClock.current = 0;
     }
@@ -526,14 +635,22 @@ function ExpanseScene({
     if (gridMatRef.current) {
       const gProg = Math.min(1, Math.max(0, (tEnter - GRID_FADE_START) / GRID_FADE_DUR));
       gridMatRef.current.opacity = inView ? easeInOutCubic(gProg) * 0.95 : 0;
+      if (inView && gProg < 1) needsMore = true;
     }
 
     const targetCamX = scrollRef.current.x + mx * 38 * CAM_SWAY;
     const targetCamY = -scrollRef.current.y - my * 28 * CAM_SWAY;
     const targetCamZ = camZ;
-    camera.position.x += (targetCamX - camera.position.x) * Math.min(1, dt * 12);
-    camera.position.y += (targetCamY - camera.position.y) * Math.min(1, dt * 12);
-    camera.position.z += (targetCamZ - camera.position.z) * Math.min(1, dt * 12);
+    if (
+      Math.abs(targetCamX - camera.position.x) > 0.1 ||
+      Math.abs(targetCamY - camera.position.y) > 0.1 ||
+      Math.abs(targetCamZ - camera.position.z) > 0.1
+    ) {
+      camera.position.x += (targetCamX - camera.position.x) * Math.min(1, dt * 12);
+      camera.position.y += (targetCamY - camera.position.y) * Math.min(1, dt * 12);
+      camera.position.z += (targetCamZ - camera.position.z) * Math.min(1, dt * 12);
+      needsMore = true;
+    }
     camera.lookAt(
       scrollRef.current.x + mx * 10 * CAM_SWAY,
       -scrollRef.current.y - my * 8 * CAM_SWAY,
@@ -543,19 +660,25 @@ function ExpanseScene({
     if (lightRef.current) {
       const lx = scrollRef.current.x - 240 - mx * 160;
       const ly = -scrollRef.current.y + 120 - my * 140;
-      lightRef.current.position.x += (lx - lightRef.current.position.x) * Math.min(1, dt * 10);
-      lightRef.current.position.y += (ly - lightRef.current.position.y) * Math.min(1, dt * 10);
+      if (Math.abs(lx - lightRef.current.position.x) > 0.5 || Math.abs(ly - lightRef.current.position.y) > 0.5) {
+        lightRef.current.position.x += (lx - lightRef.current.position.x) * Math.min(1, dt * 10);
+        lightRef.current.position.y += (ly - lightRef.current.position.y) * Math.min(1, dt * 10);
+        needsMore = true;
+      }
       lightRef.current.target.position.set(scrollRef.current.x, -scrollRef.current.y, 0);
       lightRef.current.target.updateMatrixWorld();
     }
 
-    for (let i = 0; i < slots.length; i++) {
-      const slot = slots[i];
+    for (let i = 0; i < visibleSlots.length; i++) {
+      const slot = visibleSlots[i];
       const { release, matched } = slot;
       const target = toWorld(slot);
       let m = motionMap.current.get(release.key);
       if (!m) {
-        m = { x: target.x, y: target.y - 260, z: 180, rotX: 0.45, rotY: 0, scale: 0.001, peek: 0 };
+        const settled = tEnter > 1.2;
+        m = settled
+          ? { x: target.x, y: target.y, z: matched ? 10 : -60, rotX: 0.03, rotY: 0, scale: matched ? 1 : 0.001, peek: 0 }
+          : { x: target.x, y: target.y - 260, z: 180, rotX: 0.45, rotY: 0, scale: 0.001, peek: 0 };
         motionMap.current.set(release.key, m);
       }
 
@@ -593,6 +716,19 @@ function ExpanseScene({
       m.scale += (goalScale - m.scale) * Math.min(1, dt * 12);
       m.peek += (goalPeek - m.peek) * Math.min(1, dt * 14);
 
+      if (
+        (inView && flyP < 1) ||
+        Math.abs(target.x - m.x) > 0.25 ||
+        Math.abs(goalY - m.y) > 0.25 ||
+        Math.abs(goalZ - m.z) > 0.25 ||
+        Math.abs(goalRotX - m.rotX) > 0.002 ||
+        Math.abs(goalRotY - m.rotY) > 0.002 ||
+        Math.abs(goalScale - m.scale) > 0.002 ||
+        Math.abs(goalPeek - m.peek) > 0.2
+      ) {
+        needsMore = true;
+      }
+
       const grp = groupRefs.current.get(release.key);
       if (grp) {
         grp.visible = !isBeingDragged && !(hideInspected && inspectedKey === release.key) && m.scale > 0.02 && flyP > 0;
@@ -603,6 +739,10 @@ function ExpanseScene({
 
       const dm = discRefs.current.get(release.key);
       if (dm) dm.position.set(DISC_BASE_X + m.peek, 0, 0);
+    }
+
+    if (needsMore || landingRef.current.size > 0 || draggedKey !== null) {
+      invalidate();
     }
   });
 
@@ -633,7 +773,7 @@ function ExpanseScene({
         <meshBasicMaterial color="#e8e7e3" />
       </mesh>
       <mesh position={[gridOrigin.x, gridOrigin.y, FLOOR_Z - 0.5]} raycast={NO_RAYCAST}>
-        <planeGeometry args={[step * GRID_TILES, step * GRID_TILES]} />
+        <planeGeometry args={[STEP * GRID_TILES, STEP * GRID_TILES]} />
         <meshBasicMaterial ref={gridMatRef} map={gridTex} transparent opacity={0} depthWrite={false} />
       </mesh>
       <mesh position={[0, 0, FLOOR_Z]} receiveShadow raycast={NO_RAYCAST}>
@@ -641,7 +781,7 @@ function ExpanseScene({
         <shadowMaterial transparent opacity={0.18} depthWrite={false} />
       </mesh>
 
-      {slots.map((slot) => {
+      {visibleSlots.map((slot) => {
         const w = toWorld(slot);
         return (
           <SlotLabel
@@ -655,7 +795,7 @@ function ExpanseScene({
         );
       })}
 
-      {slots.map((slot) => (
+      {visibleSlots.map((slot) => (
         <ExpanseSleeve
           key={slot.release.key}
           slot={slot}
@@ -667,9 +807,11 @@ function ExpanseScene({
           onHover={(k) => {
             if (!k) tiltRef.current.key = null;
             onSetHover(k);
+            invalidate();
           }}
           onPointerTilt={(key, nx, ny) => {
             tiltRef.current = { key, nx, ny };
+            invalidate();
           }}
           onDragStart={(release, clientX, clientY) => {
             dragRef.current = {
@@ -735,6 +877,7 @@ export default function Library({
   const scrollRef = useRef({ x: 0, y: 0 });
   const targetScrollRef = useRef({ x: 0, y: 0 });
   const mouseRef = useRef({ nx: 0, ny: 0 });
+  const invalidateRef = useRef<() => void>(() => {});
   const panRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
     active: false,
     lastX: 0,
@@ -755,6 +898,7 @@ export default function Library({
         targetScrollRef.current.x -= dx;
         targetScrollRef.current.y -= dy;
       }
+      if (inView && !paused) invalidateRef.current();
     };
     const onUp = () => {
       if (panRef.current.active) {
@@ -772,7 +916,7 @@ export default function Library({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
-  }, []);
+  }, [inView, paused]);
 
   const { slots, height } = useMemo(
     () => computeGridLayout(releases, query, sort, viewport.w, viewport.h),
@@ -786,6 +930,7 @@ export default function Library({
       if (inspectedKey) return;
       if (e.shiftKey) {
         targetScrollRef.current.x += e.deltaY !== 0 ? e.deltaY : e.deltaX;
+        invalidateRef.current();
         return;
       }
       const maxScroll = Math.max(0, height - viewport.h);
@@ -793,6 +938,7 @@ export default function Library({
       if (Math.abs(e.deltaX) > 0) {
         targetScrollRef.current.x += e.deltaX;
       }
+      invalidateRef.current();
     };
     window.addEventListener("wheel", onWheel, { passive: true });
     return () => window.removeEventListener("wheel", onWheel);
@@ -808,9 +954,13 @@ export default function Library({
           scrollRef.current.y = 0;
           targetScrollRef.current.x = 0;
           targetScrollRef.current.y = 0;
+          invalidateRef.current();
         }}
         sort={sort}
-        onSortChange={setSort}
+        onSortChange={(s) => {
+          setSort(s);
+          invalidateRef.current();
+        }}
         matchCount={matchCount}
         totalCount={releases.length}
         queueOpen={queueOpen}
@@ -828,6 +978,7 @@ export default function Library({
             e.preventDefault();
             panRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
             setPanning(true);
+            invalidateRef.current();
           }
         }}
         onAuxClick={(e) => {
@@ -838,7 +989,7 @@ export default function Library({
           flat
           shadows="percentage"
           dpr={[1, 2]}
-          frameloop={!IS_LINUX || (inView && !paused) ? "always" : "demand"}
+          frameloop="demand"
           gl={{ preserveDrawingBuffer: true }}
           camera={{ fov: CAM_FOV, position: [0, 0, 1400], near: 10, far: 4000 }}
         >
@@ -847,11 +998,13 @@ export default function Library({
             scrollRef={scrollRef}
             targetScrollRef={targetScrollRef}
             mouseRef={mouseRef}
+            invalidateRef={invalidateRef}
             hoveredKey={hoveredKey}
             inspectedKey={inspectedKey}
             hideInspected={hideInspected}
             queueOpen={queueOpen}
             inView={inView}
+            paused={paused}
             draggedKey={portalDrag?.release.key ?? null}
             onPortalDrag={setPortalDrag}
             onToggleQueue={onToggleQueue}

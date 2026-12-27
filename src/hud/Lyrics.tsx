@@ -17,6 +17,7 @@ export interface LyricsResult {
 interface LyricsProps {
   audio: HTMLAudioElement;
   analysis?: React.MutableRefObject<AudioAnalysis | null>;
+  active?: boolean;
   onSeek?: (secs: number) => void;
   path?: string;
   artist?: string;
@@ -44,6 +45,7 @@ function findActiveIndex(lines: LyricLine[], timeMs: number): number {
 export default function Lyrics({
   audio,
   analysis,
+  active = true,
   onSeek,
   path,
   artist = "",
@@ -94,17 +96,24 @@ export default function Lyrics({
       setActiveIdx(-1);
       return;
     }
-    let raf = 0;
-    const tick = () => {
+    const syncOnce = () => {
       const posSec = analysis?.current ? analysis.current.position : audio.currentTime;
       const nowMs = posSec * 1000 + nudgeMs + 100;
       const nextIdx = findActiveIndex(data.lines, nowMs);
       setActiveIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+    };
+
+    syncOnce();
+    if (!active) return;
+
+    let raf = 0;
+    const tick = () => {
+      syncOnce();
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [audio, analysis, data, nudgeMs]);
+  }, [audio, analysis, active, data, nudgeMs]);
 
   useEffect(() => () => clearTimeout(manualTimer.current), []);
 
