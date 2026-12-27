@@ -123,8 +123,8 @@ function CameraRig({ away = false, hudRef }: { away?: boolean; hudRef?: React.Re
     const tiltDeg = tiltK * 14;
 
     persp.fov = fov;
-    persp.near = Math.max(1, z * 0.1);
-    persp.far = z + 4000;
+    persp.near = Math.max(1, z - 1000);
+    persp.far = z + 1000;
     const tilt = THREE.MathUtils.degToRad(tiltDeg);
     persp.position.set(0, -Math.sin(tilt) * z, Math.cos(tilt) * z);
     persp.rotation.set(tilt, 0, 0);
@@ -167,12 +167,12 @@ function Faceplate({ R }: { R: number }) {
   return (
     <group>
       {/* Unlit, so it matches the background exactly */}
-      <mesh geometry={face} castShadow>
+      <mesh geometry={face} castShadow renderOrder={0}>
         <meshBasicMaterial color="#e8e7e3" shadowSide={THREE.DoubleSide} />
       </mesh>
       {/* Unlit faces can't receive shadows, so this invisible layer draws them */}
-      <mesh geometry={face} position={[0, 0, 0.02]} receiveShadow>
-        <shadowMaterial transparent opacity={0.18} depthWrite={false} />
+      <mesh geometry={face} position={[0, 0, 0.02]} receiveShadow renderOrder={1}>
+        <shadowMaterial transparent opacity={0.18} depthWrite={false} depthTest={false} />
       </mesh>
       {/* Walls of the platter well only: a flat face has no outer edge to show up as a line */}
       <mesh position={[0, 0, -DEPTH / 2]} rotation={[Math.PI / 2, 0, 0]} receiveShadow>

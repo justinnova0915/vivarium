@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
 import Scene, { platterRadius } from "./scene/Scene";
@@ -1229,6 +1230,20 @@ export default function App() {
     phase === "exit-listen" ||
     phase === "enter-listen" ||
     phase === "settle-listen";
+
+  useEffect(() => {
+    const onKeyDown = async (e: KeyboardEvent) => {
+      if (e.key !== "F11") return;
+      e.preventDefault();
+
+      const win = getCurrentWindow();
+      const isFull = await win.isFullscreen();
+      await win.setFullscreen(!isFull);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   return (
     <div className="app" style={{ ["--R" as string]: R + "px", ["--s" as string]: scale }}>
