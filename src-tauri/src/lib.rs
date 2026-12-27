@@ -5,7 +5,7 @@ mod press;
 mod watcher;
 mod audio;
 
-use std::{path::{self, PathBuf}, sync::Mutex};
+use std::{path::{PathBuf}, sync::Mutex};
 use tauri::{ipc::Response, AppHandle, Manager, State, Emitter};
 
 #[derive(Default)]
@@ -64,7 +64,6 @@ fn load_library(app: AppHandle, allowed: State<'_, Allowed>) -> Result<Vec<core:
     }
     sync_allowed(&allowed, &store);
     let tracks = library::sorted_tracks(&store);
-    let paths: Vec<PathBuf> = tracks.iter().map(|t| PathBuf::from(&t.path)).collect();
     Ok(tracks)
 }
 
@@ -88,7 +87,6 @@ async fn add_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -
         !tk.starts_with(&prefix)
     });
 
-    let scanned_paths: Vec<PathBuf> = scanned.iter().map(|t| PathBuf::from(&t.path)).collect();
     for t in scanned {
         let key = library::norm_key(std::path::Path::new(&t.path));
         store.tracks.insert(key, t);

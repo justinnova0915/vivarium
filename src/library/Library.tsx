@@ -29,8 +29,10 @@ const GRID_FADE_START = 0.42;
 const GRID_FADE_DUR = 0.42;
 
 const STEP = SLEEVE_SIZE + SLEEVE_GAP;
-const CULL_MARGIN = STEP * 2.2;
-const TEX_CACHE_MAX = 240;
+const CULL_MARGIN = STEP * 2.5;
+const CULL_STEP = STEP;
+const TEX_CACHE_MAX = 320;
+const TEX_BUILD_BUDGET = 4;
 
 type SleeveMotion = {
   x: number;
@@ -58,6 +60,57 @@ type DragState = {
   autoOpenedQueue: boolean;
 };
 
+type BuildTask = () => void;
+
+// Separate queues so cover art gets priority without starving labels
+const coverBuildQueue: BuildTask[] = [];
+const labelBuildQueue: BuildTask[] = [];
+const texBuildKeys = new Set<string>();
+
+function clearTexBuildQueues() {
+  coverBuildQueue.length = 0;
+  labelBuildQueue.length = 0;
+  texBuildKeys.clear();
+}
+
+function enqueueTexBuild(id: string, kind: "cover" | "label", task: BuildTask, priority = false): () => void {
+  if (texBuildKeys.has(id)) return () => {};
+  texBuildKeys.add(id);
+  const queue = kind === "cover" ? coverBuildQueue : labelBuildQueue;
+  let cancelled = false;
+  const wrapped = () => {
+    texBuildKeys.delete(id);
+    if (!cancelled) task();
+  };
+  if (priority) queue.unshift(wrapped);
+  else queue.push(wrapped);
+
+  return () => {
+    cancelled = true;
+    texBuildKeys.delete(id);
+  };
+}
+
+function drainTexBuildQueue(budget: number): boolean {
+  let count = 0;
+  // Let at least 1 label through if pending so titles/artists don't starve behind covers
+  if (count < budget && labelBuildQueue.length > 0 && coverBuildQueue.length > 0) {
+    const labelTask = labelBuildQueue.shift();
+    if (labelTask) {
+      labelTask();
+      count++;
+    }
+  }
+  while (count < budget && (coverBuildQueue.length > 0 || labelBuildQueue.length > 0)) {
+    const task = coverBuildQueue.shift() ?? labelBuildQueue.shift();
+    if (task) {
+      task();
+      count++;
+    }
+  }
+  return coverBuildQueue.length > 0 || labelBuildQueue.length > 0;
+}
+
 function touchCache<V extends THREE.Texture>(map: Map<string, V>, key: string, val: V) {
   if (map.has(key)) map.delete(key);
   map.set(key, val);
@@ -73,16 +126,76 @@ function touchCache<V extends THREE.Texture>(map: Map<string, V>, key: string, v
 const labelTexCache = new Map<string, THREE.CanvasTexture>();
 const coverTexCache = new Map<string, THREE.CanvasTexture>();
 const imageCache = new Map<string, HTMLImageElement>();
+const inflightImages = new Map<string, Promise<HTMLImageElement | null>>();
+
+const BLANK_TEX = (() => {
+  const data = new Uint8Array([220, 219, 214, 255]);
+  const t = new THREE.DataTexture(data, 1, 1);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+})();
+
+function loadDecodedImage(url: string): Promise<HTMLImageElement | null> {
+  const cached = imageCache.get(url);
+  if (cached) return Promise.resolve(cached);
+  const existing = inflightImages.get(url);
+  if (existing) return existing;
+
+  const p = new Promise<HTMLImageElement | null>((resolve) => {
+    const el = new Image();
+    if (
+      !url.startsWith("blob:") &&
+      !url.startsWith("data:") &&
+      !url.startsWith("asset:") &&
+      !url.startsWith("http://asset.localhost")
+    ) {
+      el.crossOrigin = "anonymous";
+    }
+    el.decoding = "async";
+    el.src = url;
+
+    const finish = () => {
+      inflightImages.delete(url);
+      imageCache.set(url, el);
+      registerImage(url, el);
+      resolve(el);
+    };
+
+    if (typeof el.decode === "function") {
+      el.decode().then(finish).catch(() => {
+        el.onload = finish;
+        el.onerror = () => {
+          inflightImages.delete(url);
+          resolve(null);
+        };
+      });
+    } else {
+      el.onload = finish;
+      el.onerror = () => {
+        inflightImages.delete(url);
+        resolve(null);
+      };
+    }
+  });
+
+  inflightImages.set(url, p);
+  return p;
+}
+
+function getLabelCacheKey(index: number, title: string, artist: string) {
+  return `${index}:${title}:${artist}`;
+}
 
 function getOrCreateLabelTex(index: number, title: string, artist: string): THREE.CanvasTexture {
-  const cacheKey = `${index}:${title}:${artist}`;
+  const cacheKey = getLabelCacheKey(index, title, artist);
   const existing = labelTexCache.get(cacheKey);
   if (existing) {
     touchCache(labelTexCache, cacheKey, existing);
     return existing;
   }
 
-  const S = 1.5;
+  const S = 1.25;
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(STEP * S);
   canvas.height = Math.round(STEP * S);
@@ -112,10 +225,14 @@ function getOrCreateLabelTex(index: number, title: string, artist: string): THRE
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.anisotropy = 1;
   tex.needsUpdate = true;
   touchCache(labelTexCache, cacheKey, tex);
   return tex;
+}
+
+function getCoverCacheKey(key: string, hasImg: boolean, hovered: boolean) {
+  return `${key}:${hasImg ? "img" : "txt"}:${hovered ? 1 : 0}`;
 }
 
 function getOrCreateCoverTex(
@@ -124,14 +241,14 @@ function getOrCreateCoverTex(
   img: HTMLImageElement | null,
   hovered: boolean
 ): THREE.CanvasTexture {
-  const cacheKey = `${key}:${img ? "img" : "txt"}:${hovered ? 1 : 0}`;
+  const cacheKey = getCoverCacheKey(key, Boolean(img), hovered);
   const existing = coverTexCache.get(cacheKey);
   if (existing) {
     touchCache(coverTexCache, cacheKey, existing);
     return existing;
   }
 
-  const S = 1.5;
+  const S = 1.25;
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(SLEEVE_SIZE * S);
   canvas.height = Math.round(SLEEVE_SIZE * S);
@@ -148,7 +265,7 @@ function getOrCreateCoverTex(
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.anisotropy = 2;
   tex.needsUpdate = true;
   touchCache(coverTexCache, cacheKey, tex);
   return tex;
@@ -174,7 +291,7 @@ function makeGrooveTex() {
   g.stroke();
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 4;
+  t.anisotropy = 2;
   return t;
 }
 
@@ -210,22 +327,56 @@ function SlotLabel({
   x,
   y,
   visible,
+  layoutGen,
+  onMeshRef,
 }: {
   index: number;
   release: LibraryRelease;
   x: number;
   y: number;
   visible: boolean;
+  layoutGen: number;
+  onMeshRef: (el: THREE.Mesh | null) => void;
 }) {
-  const tex = useMemo(
-    () => getOrCreateLabelTex(index, release.title, release.artist),
-    [index, release.title, release.artist]
-  );
+  const { invalidate } = useThree();
+  const cacheKey = getLabelCacheKey(index, release.title, release.artist);
+  const [tex, setTex] = useState<THREE.CanvasTexture | null>(() => labelTexCache.get(cacheKey) ?? null);
 
-  if (!visible) return null;
+  useEffect(() => {
+    const cached = labelTexCache.get(cacheKey);
+    if (cached) {
+      touchCache(labelTexCache, cacheKey, cached);
+      setTex(cached);
+      return;
+    }
+    let alive = true;
+    const cancel = enqueueTexBuild(
+      `lbl:${cacheKey}`,
+      "label",
+      () => {
+        if (!alive) return;
+        const built = getOrCreateLabelTex(index, release.title, release.artist);
+        setTex(built);
+        invalidate();
+      },
+      false
+    );
+    invalidate();
+    return () => {
+      alive = false;
+      cancel();
+    };
+  }, [cacheKey, index, release.title, release.artist, layoutGen, invalidate]);
+
+  if (!visible || !tex) return null;
 
   return (
-    <mesh position={[x, y, FLOOR_Z + 0.15]} raycast={NO_RAYCAST}>
+    <mesh
+      ref={onMeshRef}
+      position={[x, y, FLOOR_Z + 0.15]}
+      frustumCulled={false}
+      raycast={NO_RAYCAST}
+    >
       <planeGeometry args={[STEP, STEP]} />
       <meshBasicMaterial map={tex} transparent depthWrite={false} />
     </mesh>
@@ -236,6 +387,8 @@ function ExpanseSleeve({
   slot,
   hovered,
   hidden,
+  inCoreViewport,
+  layoutGen,
   grooveTex,
   onGroupRef,
   onDiscRef,
@@ -247,6 +400,8 @@ function ExpanseSleeve({
   slot: SleeveSlot;
   hovered: boolean;
   hidden: boolean;
+  inCoreViewport: boolean;
+  layoutGen: number;
   grooveTex: THREE.Texture;
   onGroupRef: (el: THREE.Group | null) => void;
   onDiscRef: (el: THREE.Mesh | null) => void;
@@ -273,34 +428,49 @@ function ExpanseSleeve({
       return;
     }
     let dead = false;
-    const el = new Image();
-    if (
-      !url.startsWith("blob:") &&
-      !url.startsWith("data:") &&
-      !url.startsWith("asset:") &&
-      !url.startsWith("http://asset.localhost")
-    ) {
-      el.crossOrigin = "anonymous";
-    }
-    el.onload = () => {
-      if (!dead) {
-        imageCache.set(url, el);
-        registerImage(url, el);
-        setImg(el);
-      }
-    };
-    el.src = url;
+    loadDecodedImage(url).then((el) => {
+      if (!dead && el) setImg(el);
+    });
     return () => { dead = true; };
   }, [release.coverUrl]);
 
-  const coverTex = useMemo(
-    () => getOrCreateCoverTex(release.key, release.title, img, hovered),
-    [release.key, release.title, img, hovered]
+  const cacheKey = getCoverCacheKey(release.key, Boolean(img), hovered);
+  const [coverTex, setCoverTex] = useState<THREE.Texture>(
+    () => coverTexCache.get(cacheKey) ?? BLANK_TEX
   );
 
   useEffect(() => {
+    const cached = coverTexCache.get(cacheKey);
+    if (cached) {
+      touchCache(coverTexCache, cacheKey, cached);
+      setCoverTex(cached);
+      invalidate();
+      return;
+    }
+    let alive = true;
+    if (hovered) {
+      const built = getOrCreateCoverTex(release.key, release.title, img, true);
+      setCoverTex(built);
+      invalidate();
+      return () => { alive = false; };
+    }
+    const cancel = enqueueTexBuild(
+      `cov:${cacheKey}`,
+      "cover",
+      () => {
+        if (!alive) return;
+        const built = getOrCreateCoverTex(release.key, release.title, img, false);
+        setCoverTex(built);
+        invalidate();
+      },
+      inCoreViewport
+    );
     invalidate();
-  }, [coverTex, invalidate]);
+    return () => {
+      alive = false;
+      cancel();
+    };
+  }, [cacheKey, release.key, release.title, img, hovered, inCoreViewport, layoutGen, invalidate]);
 
   return (
     <group
@@ -349,6 +519,7 @@ function ExpanseSleeve({
 
 function ExpanseScene({
   slots,
+  layoutGen,
   scrollRef,
   targetScrollRef,
   mouseRef,
@@ -368,6 +539,7 @@ function ExpanseScene({
   originGetterRef,
 }: {
   slots: SleeveSlot[];
+  layoutGen: number;
   scrollRef: React.MutableRefObject<{ x: number; y: number }>;
   targetScrollRef: React.MutableRefObject<{ x: number; y: number }>;
   mouseRef: React.MutableRefObject<{ nx: number; ny: number }>;
@@ -389,7 +561,9 @@ function ExpanseScene({
   const { size, camera, gl, scene, invalidate } = useThree();
   const groupRefs = useRef(new Map<string, THREE.Group | null>());
   const discRefs = useRef(new Map<string, THREE.Mesh | null>());
+  const labelRefs = useRef(new Map<string, THREE.Mesh | null>());
   const motionMap = useRef(new Map<string, SleeveMotion>());
+  const gridMeshRef = useRef<THREE.Mesh | null>(null);
   const gridMatRef = useRef<THREE.MeshBasicMaterial | null>(null);
   const landingRef = useRef(new Set<string>());
   const tiltRef = useRef<{ key: string | null; nx: number; ny: number }>({ key: null, nx: 0, ny: 0 });
@@ -413,6 +587,12 @@ function ExpanseScene({
   const [cullOrigin, setCullOrigin] = useState({ cx: 0, cy: 0 });
   const cullOriginRef = useRef(cullOrigin);
   cullOriginRef.current = cullOrigin;
+
+  // Reset cull window when query/sort changes so newly matched records immediately appear
+  useEffect(() => {
+    setCullOrigin({ cx: 0, cy: 0 });
+    invalidate();
+  }, [layoutGen, invalidate]);
 
   useEffect(() => {
     invalidateRef.current = invalidate;
@@ -521,26 +701,34 @@ function ExpanseScene({
     [size.width, size.height]
   );
 
-  const visibleSlots = useMemo(() => {
-    const viewX = cullOrigin.cx * STEP;
-    const viewY = cullOrigin.cy * STEP;
-    const minX = viewX - CULL_MARGIN;
-    const maxX = viewX + size.width + CULL_MARGIN;
-    const minY = viewY - CULL_MARGIN;
-    const maxY = viewY + size.height + CULL_MARGIN;
+  const viewBounds = useMemo(() => {
+    const viewX = cullOrigin.cx * CULL_STEP;
+    const viewY = cullOrigin.cy * CULL_STEP;
+    return {
+      coreMinX: viewX,
+      coreMaxX: viewX + size.width,
+      coreMinY: viewY,
+      coreMaxY: viewY + size.height,
+      minX: viewX - CULL_MARGIN,
+      maxX: viewX + size.width + CULL_MARGIN,
+      minY: viewY - CULL_MARGIN,
+      maxY: viewY + size.height + CULL_MARGIN,
+    };
+  }, [cullOrigin.cx, cullOrigin.cy, size.width, size.height]);
 
+  const visibleSlots = useMemo(() => {
     return slots.filter((s) => {
       const k = s.release.key;
       if (k === hoveredKey || k === inspectedKey || k === draggedKey) return true;
       if (!s.matched) return false;
       return (
-        s.x + SLEEVE_SIZE >= minX &&
-        s.x <= maxX &&
-        s.y + SLEEVE_SIZE >= minY &&
-        s.y <= maxY
+        s.x + SLEEVE_SIZE >= viewBounds.minX &&
+        s.x <= viewBounds.maxX &&
+        s.y + SLEEVE_SIZE >= viewBounds.minY &&
+        s.y <= viewBounds.maxY
       );
     });
-  }, [slots, cullOrigin.cx, cullOrigin.cy, size.width, size.height, hoveredKey, inspectedKey, draggedKey]);
+  }, [slots, viewBounds, hoveredKey, inspectedKey, draggedKey]);
 
   const gridOrigin = useMemo(() => {
     if (!slots.length) return { x: 0, y: 0 };
@@ -595,9 +783,11 @@ function ExpanseScene({
     const dt = Math.min(dtRaw, 0.05);
     const k = Math.min(1, dt * 11);
     const { nx: mx, ny: my } = mouseRef.current;
-    let needsMore = false;
 
-    const scrollK = 1 - Math.exp(-10 * dt);
+    const budget = enterClock.current < 1.35 ? 8 : TEX_BUILD_BUDGET;
+    let needsMore = drainTexBuildQueue(budget);
+
+    const scrollK = 1 - Math.exp(-12 * dt);
     const dScrollX = targetScrollRef.current.x - scrollRef.current.x;
     const dScrollY = targetScrollRef.current.y - scrollRef.current.y;
     if (Math.abs(dScrollX) > 0.25 || Math.abs(dScrollY) > 0.25) {
@@ -609,8 +799,8 @@ function ExpanseScene({
       scrollRef.current.y = targetScrollRef.current.y;
     }
 
-    const nextCx = Math.round(scrollRef.current.x / STEP);
-    const nextCy = Math.round(scrollRef.current.y / STEP);
+    const nextCx = Math.round(scrollRef.current.x / CULL_STEP);
+    const nextCy = Math.round(scrollRef.current.y / CULL_STEP);
     if (nextCx !== cullOriginRef.current.cx || nextCy !== cullOriginRef.current.cy) {
       setCullOrigin({ cx: nextCx, cy: nextCy });
       needsMore = true;
@@ -636,6 +826,13 @@ function ExpanseScene({
       const gProg = Math.min(1, Math.max(0, (tEnter - GRID_FADE_START) / GRID_FADE_DUR));
       gridMatRef.current.opacity = inView ? easeInOutCubic(gProg) * 0.95 : 0;
       if (inView && gProg < 1) needsMore = true;
+    }
+
+    // Snap the tiled grid to follow the camera seamlessly in both axes
+    if (gridMeshRef.current) {
+      const snapX = gridOrigin.x + Math.round((scrollRef.current.x - gridOrigin.x) / STEP) * STEP;
+      const snapY = gridOrigin.y + Math.round((-scrollRef.current.y - gridOrigin.y) / STEP) * STEP;
+      gridMeshRef.current.position.set(snapX, snapY, FLOOR_Z - 0.5);
     }
 
     const targetCamX = scrollRef.current.x + mx * 38 * CAM_SWAY;
@@ -737,6 +934,11 @@ function ExpanseScene({
         grp.scale.setScalar(m.scale);
       }
 
+      const lbl = labelRefs.current.get(release.key);
+      if (lbl) {
+        lbl.position.set(m.x, m.y, FLOOR_Z + 0.15);
+      }
+
       const dm = discRefs.current.get(release.key);
       if (dm) dm.position.set(DISC_BASE_X + m.peek, 0, 0);
     }
@@ -772,7 +974,7 @@ function ExpanseScene({
         <planeGeometry args={[10000, 10000]} />
         <meshBasicMaterial color="#e8e7e3" />
       </mesh>
-      <mesh position={[gridOrigin.x, gridOrigin.y, FLOOR_Z - 0.5]} raycast={NO_RAYCAST}>
+      <mesh ref={gridMeshRef} position={[gridOrigin.x, gridOrigin.y, FLOOR_Z - 0.5]} raycast={NO_RAYCAST}>
         <planeGeometry args={[STEP * GRID_TILES, STEP * GRID_TILES]} />
         <meshBasicMaterial ref={gridMatRef} map={gridTex} transparent opacity={0} depthWrite={false} />
       </mesh>
@@ -791,44 +993,55 @@ function ExpanseScene({
             x={w.x}
             y={w.y}
             visible={slot.matched && inView}
+            layoutGen={layoutGen}
+            onMeshRef={(el) => labelRefs.current.set(slot.release.key, el)}
           />
         );
       })}
 
-      {visibleSlots.map((slot) => (
-        <ExpanseSleeve
-          key={slot.release.key}
-          slot={slot}
-          hovered={hoveredKey === slot.release.key}
-          hidden={draggedKey === slot.release.key || (hideInspected && inspectedKey === slot.release.key)}
-          grooveTex={grooveTex}
-          onGroupRef={(el) => groupRefs.current.set(slot.release.key, el)}
-          onDiscRef={(el) => discRefs.current.set(slot.release.key, el)}
-          onHover={(k) => {
-            if (!k) tiltRef.current.key = null;
-            onSetHover(k);
-            invalidate();
-          }}
-          onPointerTilt={(key, nx, ny) => {
-            tiltRef.current = { key, nx, ny };
-            invalidate();
-          }}
-          onDragStart={(release, clientX, clientY) => {
-            dragRef.current = {
-              key: release.key,
-              release,
-              startX: clientX,
-              startY: clientY,
-              dragging: false,
-              autoOpenedQueue: false,
-            };
-          }}
-          onClick={(s) => {
-            if (dragRef.current.dragging || performance.now() - suppressClickRef.current < 220) return;
-            onInspect(s, measureOrigin(s.release.key));
-          }}
-        />
-      ))}
+      {visibleSlots.map((slot) => {
+        const inCoreViewport =
+          slot.x + SLEEVE_SIZE >= viewBounds.coreMinX &&
+          slot.x <= viewBounds.coreMaxX &&
+          slot.y + SLEEVE_SIZE >= viewBounds.coreMinY &&
+          slot.y <= viewBounds.coreMaxY;
+        return (
+          <ExpanseSleeve
+            key={slot.release.key}
+            slot={slot}
+            hovered={hoveredKey === slot.release.key}
+            hidden={draggedKey === slot.release.key || (hideInspected && inspectedKey === slot.release.key)}
+            inCoreViewport={inCoreViewport}
+            layoutGen={layoutGen}
+            grooveTex={grooveTex}
+            onGroupRef={(el) => groupRefs.current.set(slot.release.key, el)}
+            onDiscRef={(el) => discRefs.current.set(slot.release.key, el)}
+            onHover={(k) => {
+              if (!k) tiltRef.current.key = null;
+              onSetHover(k);
+              invalidate();
+            }}
+            onPointerTilt={(key, nx, ny) => {
+              tiltRef.current = { key, nx, ny };
+              invalidate();
+            }}
+            onDragStart={(release, clientX, clientY) => {
+              dragRef.current = {
+                key: release.key,
+                release,
+                startX: clientX,
+                startY: clientY,
+                dragging: false,
+                autoOpenedQueue: false,
+              };
+            }}
+            onClick={(s) => {
+              if (dragRef.current.dragging || performance.now() - suppressClickRef.current < 220) return;
+              onInspect(s, measureOrigin(s.release.key));
+            }}
+          />
+        );
+      })}
     </>
   );
 }
@@ -866,6 +1079,7 @@ export default function Library({
 }: LibraryProps) {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SortKey>("artist");
+  const [layoutGen, setLayoutGen] = useState(0);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [panning, setPanning] = useState(false);
   const [portalDrag, setPortalDrag] = useState<PortalDrag | null>(null);
@@ -883,6 +1097,13 @@ export default function Library({
     lastX: 0,
     lastY: 0,
   });
+
+  useEffect(() => {
+    const first = releases.slice(0, 16);
+    first.forEach((r) => {
+      if (r.coverUrl) void loadDecodedImage(r.coverUrl);
+    });
+  }, [releases]);
 
   useEffect(() => {
     const onResize = () => setViewport({ w: window.innerWidth, h: window.innerHeight });
@@ -933,8 +1154,11 @@ export default function Library({
         invalidateRef.current();
         return;
       }
-      const maxScroll = Math.max(0, height - viewport.h);
-      targetScrollRef.current.y = Math.max(0, Math.min(maxScroll, targetScrollRef.current.y + e.deltaY));
+      const maxScrollY = Math.max(0, (height - viewport.h) / 2);
+      targetScrollRef.current.y = Math.max(
+        -maxScrollY,
+        Math.min(maxScrollY, targetScrollRef.current.y + e.deltaY)
+      );
       if (Math.abs(e.deltaX) > 0) {
         targetScrollRef.current.x += e.deltaX;
       }
@@ -944,22 +1168,28 @@ export default function Library({
     return () => window.removeEventListener("wheel", onWheel);
   }, [height, viewport.h, inspectedKey]);
 
+  const resetLayout = () => {
+    clearTexBuildQueues();
+    scrollRef.current.x = 0;
+    scrollRef.current.y = 0;
+    targetScrollRef.current.x = 0;
+    targetScrollRef.current.y = 0;
+    setLayoutGen((g) => g + 1);
+    invalidateRef.current();
+  };
+
   return (
     <div className="lib-shell">
       <LibraryBar
         query={query}
         onQueryChange={(q) => {
           setQuery(q);
-          scrollRef.current.x = 0;
-          scrollRef.current.y = 0;
-          targetScrollRef.current.x = 0;
-          targetScrollRef.current.y = 0;
-          invalidateRef.current();
+          resetLayout();
         }}
         sort={sort}
         onSortChange={(s) => {
           setSort(s);
-          invalidateRef.current();
+          resetLayout();
         }}
         matchCount={matchCount}
         totalCount={releases.length}
@@ -987,14 +1217,15 @@ export default function Library({
       >
         <Canvas
           flat
-          shadows="percentage"
-          dpr={[1, 2]}
+          shadows
+          dpr={[1, 1.5]}
           frameloop="demand"
-          gl={{ preserveDrawingBuffer: true }}
+          gl={{ preserveDrawingBuffer: false, antialias: true }}
           camera={{ fov: CAM_FOV, position: [0, 0, 1400], near: 10, far: 4000 }}
         >
           <ExpanseScene
             slots={slots}
+            layoutGen={layoutGen}
             scrollRef={scrollRef}
             targetScrollRef={targetScrollRef}
             mouseRef={mouseRef}

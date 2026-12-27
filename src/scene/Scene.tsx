@@ -318,6 +318,9 @@ function Deck({
     const sp = spin.current;
     const target = playing && st.phase === "idle" && st.has ? RPM : 0;
     sp.speed += (target - sp.speed) * Math.min(1, dt * (target ? 1.8 : 3));
+    if (target === 0 && Math.abs(sp.speed) < 0.001) {
+      sp.speed = 0;
+    }
     if (!sp.scrubbing) sp.angle += sp.speed * dt;
 
     lift.current.visible = st.has;
@@ -327,6 +330,9 @@ function Deck({
     rot.current.rotation.z = -sp.angle;
     plat.current.rotation.z = -sp.angle;
 
+    if (st.phase !== "idle" || Math.abs(sp.speed) > 0) {
+      invalidate();
+    }
     if (justSeated) onSeated();
   });
 
