@@ -31,7 +31,7 @@ const GRID_FADE_DUR = 0.42;
 const STEP = SLEEVE_SIZE + SLEEVE_GAP;
 const CULL_MARGIN = STEP * 2.5;
 const CULL_STEP = STEP;
-const TEX_CACHE_MAX = 320;
+const TEX_CACHE_MAX = 1500;
 const TEX_BUILD_BUDGET = 4;
 
 type SleeveMotion = {
@@ -688,6 +688,7 @@ const ExpanseScene = memo(function ExpanseScene({
   useEffect(() => {
     const nextZ = baseCamZ / Math.max(0.05, zoomRef.current);
     camera.position.z = nextZ;
+    camera.near = Math.max(10, nextZ * 0.15);
     camera.far = Math.max(4000, nextZ * 2.5);
     camera.updateProjectionMatrix();
     invalidate();
@@ -942,8 +943,13 @@ const ExpanseScene = memo(function ExpanseScene({
       camera.position.x += (targetCamX - camera.position.x) * Math.min(1, dt * 12);
       camera.position.y += (targetCamY - camera.position.y) * Math.min(1, dt * 12);
       camera.position.z += (targetCamZ - camera.position.z) * Math.min(1, dt * 12);
+      const neededNear = Math.max(10, camera.position.z * 0.15);
       const neededFar = Math.max(4000, camera.position.z * 2.5);
-      if (Math.abs(camera.far - neededFar) > 500) {
+      if (
+        Math.abs(camera.near - neededNear) > 5 ||
+        Math.abs(camera.far - neededFar) > 500
+      ) {
+        camera.near = neededNear;
         camera.far = neededFar;
         camera.updateProjectionMatrix();
       }
