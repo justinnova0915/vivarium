@@ -8,6 +8,7 @@ use std::{
 };
 
 const NEGATIVE_CACHE_SECS: u64 = 10 * 60;
+const MAX_DURATION_DIFF_SECS: f64 = 4.0;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LyricLine {
@@ -48,6 +49,23 @@ fn norm(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+fn exact_match(
+    query_artist: &str,
+    query_title: &str,
+    found_artists: &[&str],
+    found_title: &str,
+) -> bool {
+    let qa = norm(query_artist);
+    let qt = norm(query_title);
+    if qa.is_empty() || qt.is_empty() {
+        return false;
+    }
+    if norm(found_title) != qt {
+        return false;
+    }
+    found_artists.iter().any(|a| norm(a) == qa)
 }
 
 fn cache_path(cache_dir: &Path, artist: &str, title: &str, duration: f64) -> std::path::PathBuf {
@@ -165,14 +183,18 @@ async fn fetch_lrclib(
     if let Ok(resp) = exact {
         if resp.status().is_success() {
             if let Ok(j) = resp.json::<serde_json::Value>().await {
-                if let Some(s) = j["syncedLyrics"].as_str() {
-                    let lines = parse_lrc(s);
-                    if !lines.is_empty() {
-                        return Some(LyricsResult {
-                            synced: true,
-                            lines,
-                            source: "lrclib".into(),
-                        });
+                let fa = j["artistName"].as_str().unwrap_or("");
+                let ft = j["trackName"].as_str().unwrap_or("");
+                if exact_match(artist, title, &[fa], ft) {
+                    if let Some(s) = j["syncedLyrics"].as_str() {
+                        let lines = parse_lrc(s);
+                        if !lines.is_empty() {
+                            return Some(LyricsResult {
+                                synced: true,
+                                lines,
+                                source: "lrclib".into(),
+                            });
+                        }
                     }
                 }
             }
@@ -188,19 +210,31 @@ async fn fetch_lrclib(
         .ok()?;
     let arr = resp.json::<serde_json::Value>().await.ok()?;
     let items = arr.as_array()?;
-    let best = items.iter().filter_map(|x| {
-        let s = x["syncedLyrics"].as_str()?;
-        let lines = parse_lrc(s);
-        if lines.is_empty() {
-            return None;
-        }
-        let d = x["duration"].as_f64().unwrap_or(0.0);
-        let diff = if duration > 0.0 { (d - duration).abs() } else { 0.0 };
-        if duration > 0.0 && diff > 4.0 {
-            return None;
-        }
-        Some((diff, lines))
-    }).min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))?;
+    let best = items
+        .iter()
+        .filter_map(|x| {
+            let fa = x["artistName"].as_str().unwrap_or("");
+            let ft = x["trackName"].as_str().unwrap_or("");
+            if !exact_match(artist, title, &[fa], ft) {
+                return None;
+            }
+            let s = x["syncedLyrics"].as_str()?;
+            let lines = parse_lrc(s);
+            if lines.is_empty() {
+                return None;
+            }
+            let d = x["duration"].as_f64().unwrap_or(0.0);
+            let diff = if duration > 0.0 {
+                (d - duration).abs()
+            } else {
+                0.0
+            };
+            if duration > 0.0 && diff > MAX_DURATION_DIFF_SECS {
+                return None;
+            }
+            Some((diff, lines))
+        })
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))?;
 
     Some(LyricsResult {
         synced: true,
@@ -233,12 +267,27 @@ async fn fetch_netease(
         .iter()
         .filter_map(|s| {
             let id = s["id"].as_u64()?;
+            let ft = s["name"].as_str().unwrap_or("");
+            let found_artists: Vec<&str> = s["artists"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a["name"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !exact_match(artist, title, &found_artists, ft) {
+                return None;
+            }
             let dur = s["duration"].as_f64().unwrap_or(0.0);
             let diff = if duration > 0.0 {
-                (dur - target_ms).abs()
+                (dur - target_ms).abs() / 1000.0
             } else {
                 0.0
             };
+            if duration > 0.0 && diff > MAX_DURATION_DIFF_SECS {
+                return None;
+            }
             Some((diff, id))
         })
         .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
@@ -332,7 +381,7 @@ pub async fn get_lyrics(
     let netease = netease_task.await.ok().flatten();
     let lrclib = lrclib_task.await.ok().flatten();
 
-    let found = netease.or(lrclib);
+    let found = lrclib.or(netease);
     let entry = CacheEntry {
         saved_at: now_secs(),
         result: found.clone(),

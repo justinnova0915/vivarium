@@ -5,8 +5,8 @@ mod press;
 mod watcher;
 mod audio;
 
-use std::{path::{PathBuf}, sync::Mutex};
-use tauri::{ipc::Response, AppHandle, Manager, State, Emitter};
+use std::{path::PathBuf, sync::Mutex};
+use tauri::{ipc::Response, AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
 struct Allowed(Mutex<Vec<PathBuf>>);
@@ -56,14 +56,20 @@ fn prune_missing(store: &mut library::LibraryStore) -> bool {
 }
 
 #[tauri::command]
-fn load_library(app: AppHandle, allowed: State<'_, Allowed>) -> Result<Vec<core::TrackInfo>, String> {
+async fn load_library(app: AppHandle, allowed: State<'_, Allowed>) -> Result<Vec<core::TrackInfo>, String> {
     let file = library_file(&app)?;
-    let mut store = library::load(&file);
-    if prune_missing(&mut store) {
-        let _ = library::save(&file, &store);
-    }
+    let (store, tracks) = tauri::async_runtime::spawn_blocking(move || {
+        let mut store = library::load(&file);
+        if prune_missing(&mut store) {
+            let _ = library::save(&file, &store);
+        }
+        let tracks = library::sorted_tracks(&store);
+        (store, tracks)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
     sync_allowed(&allowed, &store);
-    let tracks = library::sorted_tracks(&store);
     Ok(tracks)
 }
 
@@ -250,7 +256,9 @@ pub fn run() {
         .manage(audio::AudioPlayer::new())
         .setup(move |app| {
             let app_handle = app.handle().clone();
-            let folders: Vec<PathBuf> = library_file(&app_handle).map(|file| library::load(&file).folders.into_iter().map(PathBuf::from).collect()).unwrap_or_default();
+            let folders: Vec<PathBuf> = library_file(&app_handle)
+                .map(|file| library::load(&file).folders.into_iter().map(PathBuf::from).collect())
+                .unwrap_or_default();
             let w = watcher::start(folders, move || {
                 let _ = app_handle.emit("library-changed", ());
             })?;
