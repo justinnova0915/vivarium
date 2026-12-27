@@ -90,6 +90,7 @@ type WorldProps = {
   onSeated: () => void;
   away?: boolean;
   hudRef?: React.RefObject<HTMLDivElement | null>;
+  invalidateRef?: React.MutableRefObject<(() => void) | null>;
 };
 
 const EXIT_DUR = 0.85; // matches EXIT_LISTEN_MS in App.tsx
@@ -210,6 +211,7 @@ function Deck({
   artist,
   title,
   onSeated,
+  invalidateRef,
 }: WorldProps & { R: number }) {
   const { invalidate } = useThree();
   const plat = useRef<THREE.Group>(null!);
@@ -222,6 +224,14 @@ function Deck({
     t: 0,
     has: false,
   });
+
+  useEffect(() => {
+    if (!invalidateRef) return;
+    invalidateRef.current = invalidate;
+    return () => {
+      invalidateRef.current = null;
+    };
+  }, [invalidateRef, invalidate]);
 
   const bandSig = bandFracs.map((f) => f.toFixed(4)).join(",");
   const tex = useMemo(() => grooveTex(bandFracs), [bandSig]);
@@ -417,7 +427,7 @@ function World(p: WorldProps) {
   );
 }
 
-export default function Scene({ active, away = false, hudRef, ...p }: WorldProps & { active: boolean }) {
+export default function Scene({ active, away = false, hudRef, invalidateRef, ...p }: WorldProps & { active: boolean }) {
   return (
     <Canvas
       flat
@@ -427,7 +437,7 @@ export default function Scene({ active, away = false, hudRef, ...p }: WorldProps
       camera={{ fov: 1, position: [0, 0, 40000], near: 1000, far: 60000 }}
       style={{ position: "absolute", inset: 0 }}
     >
-      <World {...p} away={away} hudRef={hudRef} />
+      <World {...p} away={away} hudRef={hudRef} invalidateRef={invalidateRef} />
     </Canvas>
   );
 }

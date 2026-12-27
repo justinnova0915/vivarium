@@ -120,6 +120,7 @@ export default function App() {
   const [exitHiddenKey, setExitHiddenKey] = useState<string | null>(null);
   const [extractReq, setExtractReq] = useState<ExtractRequest | null>(null);
   const [pressOpen, setPressOpen] = useState(false);
+  const [scrubTick, setScrubTick] = useState(0);
   const libPausedForPress = pressOpen;
   const press = usePress();
   const pressOpenRef = useRef(false);
@@ -130,6 +131,7 @@ export default function App() {
   const nativeState = useRef({ playing: false, position: 0, ended: false });
   const nativeEndedHandled = useRef(false);
   const nextRef = useRef<() => void>(() => {});
+  const invalidateSceneRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const update = () => setFocused(document.hasFocus() && !document.hidden);
@@ -616,6 +618,7 @@ export default function App() {
           } else if (audio.duration) {
             audio.currentTime = Math.min(audio.duration, clamped);
           }
+          setScrubTick((n) => n + 1);
         } else {
           setTrackIdx(i);
           pendingSeekSecRef.current = clamped;
@@ -1128,6 +1131,7 @@ export default function App() {
         if (analysisRef.current) analysisRef.current.position = t;
         void audioSeek(t);
       } else audio.currentTime += 5;
+      setScrubTick((n) => n + 1);
     } else if (e.code === "ArrowLeft") {
       if (e.shiftKey) prev();
       else if (IS_LINUX) {
@@ -1136,6 +1140,7 @@ export default function App() {
         if (analysisRef.current) analysisRef.current.position = t;
         void audioSeek(t);
       } else audio.currentTime -= 5;
+      setScrubTick((n) => n + 1);
     } else if (!inspectedRef.current && e.key === "q") setTray((t) => !t);
     else if (!inspectedRef.current && e.key === "l") goToView(viewRef.current === "listen" ? "library" : "listen");
   };
@@ -1190,6 +1195,7 @@ export default function App() {
         else audio.pause();
       }
       spin.current.angle += d;
+      invalidateSceneRef.current?.();
       const dur = IS_LINUX ? (cur.duration || 0) : (audio.duration || 0);
       const basePos = IS_LINUX ? nativeState.current.position : audio.currentTime;
       const nextPos = Math.min(dur, Math.max(0, basePos + (d / (2 * Math.PI)) * SECS_PER_REV));
@@ -1200,6 +1206,7 @@ export default function App() {
       } else {
         audio.currentTime = nextPos;
       }
+      setScrubTick((n) => n + 1);
     }
   };
   const recUp = () => {
@@ -1284,6 +1291,7 @@ export default function App() {
           active={!hideListen && !bgPaused && (playing || phase !== "listen" || Boolean(transfer) || Boolean(pendingItemId))}
           away={!prefersReducedMotion() && (phase === "exit-listen" || hideListen)}
           hudRef={hudRef}
+          invalidateRef={invalidateSceneRef}
           spin={spin}
           playing={playing}
           trackKey={sceneTrackKey}
@@ -1341,6 +1349,7 @@ export default function App() {
                     nativeState.current.position = secs;
                     if (analysisRef.current) analysisRef.current.position = secs;
                     void audioSeek(secs);
+                    setScrubTick((n) => n + 1);
                   }
                 : undefined
             }
@@ -1361,6 +1370,7 @@ export default function App() {
             graph={graph}
             analysis={IS_LINUX ? analysisRef : undefined}
             active={playing && focused}
+            scrubTick={scrubTick}
             spin={spin}
             bandFracs={bandFracs}
             trackStartFrac={trackStartFrac}

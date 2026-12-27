@@ -20,6 +20,7 @@ export function Instruments(p: {
   graph: React.MutableRefObject<AudioGraph | null>;
   analysis?: React.MutableRefObject<AudioAnalysis | null>;
   active?: boolean;
+  scrubTick?: number;
   spin: React.MutableRefObject<Spin>;
   bandFracs: number[];
   trackStartFrac: number;
@@ -36,6 +37,7 @@ export function Instruments(p: {
     graph,
     analysis,
     active = true,
+    scrubTick = 0,
     bandFracs,
     trackStartFrac,
     trackSpanFrac,
@@ -46,6 +48,7 @@ export function Instruments(p: {
     h,
     s,
   } = p;
+  void scrubTick;
   const [, tick] = useReducer((x: number) => x + 1, 0);
   const meter = useRef<HTMLCanvasElement>(null);
   const phase = useRef<HTMLCanvasElement>(null);
