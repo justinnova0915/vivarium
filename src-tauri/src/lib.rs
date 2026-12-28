@@ -4,6 +4,7 @@ mod lyrics;
 mod press;
 mod watcher;
 mod audio;
+mod discord;
 
 use std::{path::PathBuf, sync::Mutex};
 use tauri::{ipc::Response, AppHandle, Emitter, Manager, State};
@@ -254,6 +255,7 @@ pub fn run() {
         .manage(Allowed::default())
         .manage(watcher::LibWatcher(std::sync::Mutex::new(None)))
         .manage(audio::AudioPlayer::new())
+        .manage(discord::DiscordState::new())
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let folders: Vec<PathBuf> = library_file(&app_handle)
@@ -281,7 +283,9 @@ pub fn run() {
             audio_seek,
             audio_stop,
             audio_state,
-            audio_analysis
+            audio_analysis,
+            discord::discord_set_playing,
+            discord::discord_clear,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

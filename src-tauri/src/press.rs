@@ -131,16 +131,52 @@ fn ensure_tools(bin_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn clean_path() -> std::ffi::OsString {
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let Some(path_var) = env::var_os("PATH") else {
+        return std::ffi::OsString::new();
+    };
+
+    let cleaned: Vec<PathBuf> = env::split_paths(&path_var)
+        .filter_map(|p| {
+            // Resolve junctions (like Scoop's `current`) to their real folder
+            // and strip the \\?\ verbatim prefix that canonicalize adds on Windows.
+            match fs::canonicalize(&p) {
+                Ok(real) => {
+                    let s = real.to_string_lossy();
+                    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+                    Some(PathBuf::from(stripped))
+                }
+                // Drop entries Windows refuses to traverse (e.g. WinError 448)
+                Err(_) => None,
+            }
+        })
+        .collect();
+
+    env::join_paths(cleaned).unwrap_or(path_var)
+}
+
 fn ytdlp(bin_dir: &Path) -> Command {
     let tools = resolve_tools(bin_dir);
     let mut c = Command::new(&tools.ytdlp);
-    c.args(["--encoding", "utf-8", "--no-playlist"]);
+    c.args([
+        "--encoding", "utf-8",
+        "--no-playlist",
+        "-4",
+        "--sleep-requests", "1",
+        "--cookies-from-browser", "firefox",
+    ]);
     if let Some(dir) = &tools.ffmpeg_dir {
         c.arg("--ffmpeg-location").arg(dir);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        c.env("PATH", clean_path());
         c.creation_flags(0x0800_0000); // no console window
     }
     c
@@ -168,12 +204,7 @@ fn run(mut cmd: Command, mut on_line: impl FnMut(&str)) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(err
-            .lines()
-            .rev()
-            .find(|l| l.starts_with("ERROR"))
-            .unwrap_or("Download failed.")
-            .to_string())
+        Err(err.trim().to_string())
     }
 }
 

@@ -42,6 +42,7 @@ import {
 } from "./lib/tauri";
 import type { AudioAnalysis, RawTrack } from "./lib/tauri";
 import Lyrics from "./hud/Lyrics";
+import { useDiscordPresence } from "./lib/discord";
 import "./styles/App.css";
 
 const IS_LINUX = /Linux/i.test(navigator.userAgent) && !/Android/i.test(navigator.userAgent);
@@ -283,6 +284,19 @@ export default function App() {
     return { title: m.title ?? t.title, artist: m.artist ?? t.artist, feat: m.feat ?? t.feat };
   };
   const ci = cur ? info(cur) : null;
+  useDiscordPresence(
+    cur && ci
+      ? {
+          title: ci.title,
+          artist: [ci.artist, ci.feat && `feat. ${ci.feat}`].filter(Boolean).join(" "),
+          album: curItem?.name || cur.album || "Vivarium",
+          durationSecs: IS_LINUX ? cur.duration || 0 : audio.duration || cur.duration || 0,
+          elapsedSecs: IS_LINUX ? nativeState.current.position : audio.currentTime || 0,
+          isPlaying: playing,
+          scrubTick,
+        }
+      : null
+  );
   const liveFrac = IS_LINUX
     ? cur?.duration
       ? Math.min(1, nativeState.current.position / cur.duration)
