@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="103 -50 678 678" width="1024" height="1024" xmlns:c2pa="http://c2pa.org/manifest">
+<defs><clipPath id="w"><polygon points="198.1,232 341.4,268 445,548 315,548"/></clipPath><clipPath id="b"><rect x="0" y="-60" width="900" height="608"/></clipPath><clipPath id="h"><rect x="0" y="-60" width="900" height="626"/></clipPath></defs>
+<g fill="#f4f4f0" stroke="#f4f4f0" stroke-linejoin="round"><g stroke-width="36"><polygon points="130,48 260,48 445,548 315,548"/></g><g stroke-width="56" clip-path="url(#h)"><polygon points="427,499.4 572.9,105 649,109 603.4,120 445,548"/><ellipse cx="649.2" cy="109" rx="82" ry="58" transform="rotate(-20 649.2 109)"/></g></g>
+<g fill="#f4481f"><polygon points="130,48 260,48 445,548 315,548"/></g>
+<g clip-path="url(#w)"><rect x="190" y="220" width="270" height="340" fill="#f4f4f0"/>
+<path stroke="#11110f" stroke-width="16" fill="none" d="M258.7,220 L380,548 M180,400 L460,298.4 M180,492 L460,390.4"/>
+<polygon points="198.1,232 341.4,268 445,548 315,548" fill="none" stroke="#11110f" stroke-width="30"/></g>
+<g clip-path="url(#b)" fill="#11110f" stroke="#11110f" stroke-width="20" stroke-linejoin="round"><polygon points="427,499.4 572.9,105 649,109 603.4,120 445,548"/><ellipse cx="649.2" cy="109" rx="82" ry="58" transform="rotate(-20 649.2 109)"/></g></svg>

@@ -98,7 +98,7 @@ export default function App() {
   const [trackIdx, setTrackIdx] = useState(0);
   const [nonce, setNonce] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [focused, setFocused] = useState(() => document.hasFocus() && !document.hidden);
+  const [focused, setFocused] = useState(() => !document.hidden);
   const [view, setView] = useState<"listen" | "library">("listen");
   const [phase, setPhase] = useState<ViewPhase>("listen");
   const [tray, setTray] = useState(false);
@@ -134,13 +134,9 @@ export default function App() {
   const invalidateSceneRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    const update = () => setFocused(document.hasFocus() && !document.hidden);
-    window.addEventListener("focus", update);
-    window.addEventListener("blur", update);
+    const update = () => setFocused(!document.hidden);
     document.addEventListener("visibilitychange", update);
     return () => {
-      window.removeEventListener("focus", update);
-      window.removeEventListener("blur", update);
       document.removeEventListener("visibilitychange", update);
     };
   }, []);
@@ -577,6 +573,7 @@ export default function App() {
       } else {
         audio.currentTime = 0;
       }
+      setScrubTick((n) => n + 1);
       return;
     }
     if (safeTrackIdx > 0) {
@@ -599,6 +596,7 @@ export default function App() {
       } else {
         audio.currentTime = 0;
       }
+      setScrubTick((n) => n + 1);
     }
   };
 

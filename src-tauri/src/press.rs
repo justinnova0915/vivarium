@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 
 #[derive(Clone, Serialize)]
@@ -18,9 +19,125 @@ pub struct PressResult {
     failed: usize,
 }
 
-fn ytdlp() -> Command {
-    let mut c = Command::new("yt-dlp");
+struct ToolPaths {
+    ytdlp: PathBuf,
+    ffmpeg_dir: Option<PathBuf>,
+}
+
+static TOOLS: OnceLock<ToolPaths> = OnceLock::new();
+
+fn on_path(name: &str, flag: &str) -> bool {
+    let mut c = Command::new(name);
+    c.arg(flag)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn resolve_tools(bin_dir: &Path) -> &'static ToolPaths {
+    TOOLS.get_or_init(|| {
+        let exe = if cfg!(windows) { ".exe" } else { "" };
+
+        let ytdlp = if on_path("yt-dlp", "--version") {
+            PathBuf::from("yt-dlp")
+        } else {
+            bin_dir.join(format!("yt-dlp{exe}"))
+        };
+
+        let ffmpeg_dir = if on_path("ffmpeg", "-version") {
+            None
+        } else {
+            Some(bin_dir.to_path_buf())
+        };
+
+        ToolPaths { ytdlp, ffmpeg_dir }
+    })
+}
+
+fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("vivarium")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client.get(url).send().map_err(|e| format!("Download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} while downloading tool.", resp.status()));
+    }
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    std::io::copy(&mut resp, &mut file).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn make_executable(_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(_path, perms);
+        }
+    }
+}
+
+fn ensure_tools(bin_dir: &Path) -> Result<(), String> {
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+
+    // 1. Ensure yt-dlp
+    let ytdlp_dest = bin_dir.join(format!("yt-dlp{exe}"));
+    if !on_path("yt-dlp", "--version") && !ytdlp_dest.exists() {
+        let url = if cfg!(windows) {
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+        } else if cfg!(target_os = "macos") {
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+        } else {
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+        };
+        download_file(url, &ytdlp_dest)?;
+        make_executable(&ytdlp_dest);
+    }
+
+    // 2. Ensure ffmpeg (Windows auto-zip; Linux/macOS falls back to system package manager)
+    let ffmpeg_dest = bin_dir.join(format!("ffmpeg{exe}"));
+    if !on_path("ffmpeg", "-version") && !ffmpeg_dest.exists() {
+        #[cfg(windows)]
+        {
+            let zip_path = bin_dir.join("ffmpeg.zip");
+            let url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+            download_file(url, &zip_path)?;
+            let file = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                if entry.name().map_err(|e| e.to_string())?.ends_with("/bin/ffmpeg.exe") {
+                    let mut out = std::fs::File::create(&ffmpeg_dest).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                    break;
+                }
+            }
+            let _ = std::fs::remove_file(&zip_path);
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("ffmpeg not found on PATH. Please install ffmpeg via your package manager.".into());
+        }
+    }
+
+    Ok(())
+}
+
+fn ytdlp(bin_dir: &Path) -> Command {
+    let tools = resolve_tools(bin_dir);
+    let mut c = Command::new(&tools.ytdlp);
     c.args(["--encoding", "utf-8", "--no-playlist"]);
+    if let Some(dir) = &tools.ffmpeg_dir {
+        c.arg("--ffmpeg-location").arg(dir);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -51,7 +168,12 @@ fn run(mut cmd: Command, mut on_line: impl FnMut(&str)) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(err.lines().rev().find(|l| l.starts_with("ERROR")).unwrap_or("Download failed.").to_string())
+        Err(err
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("ERROR"))
+            .unwrap_or("Download failed.")
+            .to_string())
     }
 }
 
@@ -69,6 +191,7 @@ fn download(
     url: &str,
     dir: &Path,
     cache_dir: &Path,
+    bin_dir: &Path,
     index: usize,
     total: usize,
     ch: &Channel<PressEvent>,
@@ -81,7 +204,7 @@ fn download(
     } else {
         "%(album,playlist_title,title).100B/%(title).150B [%(id)s].%(ext)s".to_string()
     };
-    let mut cmd = ytdlp();
+    let mut cmd = ytdlp(bin_dir);
     cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "flac", "--audio-quality", "0"])
         .args(["--embed-metadata", "--embed-thumbnail"])
         .args(["--write-thumbnail", "--convert-thumbnails", "jpg"])
@@ -135,11 +258,14 @@ pub async fn press_start(app: AppHandle, url: String, on_event: Channel<PressEve
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("art");
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let bin_dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("bin");
+    std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let app_bg = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        ensure_tools(&bin_dir)?;
         let mut urls = Vec::new();
-        let mut list = ytdlp();
+        let mut list = ytdlp(&bin_dir);
         list.args(["--flat-playlist", "--print", "%(webpage_url,url)s", "--", &url]);
         run(list, |l| {
             if l.starts_with("http") {
@@ -151,7 +277,7 @@ pub async fn press_start(app: AppHandle, url: String, on_event: Channel<PressEve
         let mut failed = 0;
         let mut last_error = String::from("Nothing to download.");
         for (index, u) in urls.iter().enumerate() {
-            if let Err(e) = download(u, &dir, &cache_dir, index, total, &on_event) {
+            if let Err(e) = download(u, &dir, &cache_dir, &bin_dir, index, total, &on_event) {
                 failed += 1;
                 last_error = e;
             }

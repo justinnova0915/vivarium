@@ -109,6 +109,21 @@ fn save_embedded_art(cache: &Path, data: &[u8]) -> Option<String> {
     save_art(cache, data)
 }
 
+fn dedupe_artists(raw: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let clean = part.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if seen.insert(clean.to_lowercase()) {
+            out.push(clean);
+        }
+    }
+    out.join(", ")
+}
+
 fn read_track(p: &Path, cache: &Path) -> TrackInfo {
     let name = |s: Option<&std::ffi::OsStr>| s.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut t = TrackInfo {
@@ -128,7 +143,7 @@ fn read_track(p: &Path, cache: &Path) -> TrackInfo {
         if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
             let clean = |s: Option<std::borrow::Cow<'_, str>>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             t.title = clean(tag.title());
-            t.artist = clean(tag.artist());
+            t.artist = clean(tag.artist()).map(|s| dedupe_artists(&s));
             t.album = clean(tag.album());
             let pics = tag.pictures();
             let pic = pics.iter().find(|x| x.pic_type() == PictureType::CoverFront).or_else(|| pics.first());

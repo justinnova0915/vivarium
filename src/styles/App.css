@@ -410,7 +410,6 @@ button, input { font: inherit; color: inherit; }
 .edit .btn { height: 34px; padding: 0 14px; }
 .note { position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%); padding: 8px 14px; background: var(--ink); color: var(--plate); z-index: 5; }
 
-/* VU meters: bottom right, above the waveform */
 .stereo-meters {
   position: absolute;
   right: calc(30px * var(--s, 1));

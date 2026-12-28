@@ -53,6 +53,7 @@ Most of the recent work has gone into getting the 3D sleeve transitions, depth c
 
 ## Whats next
 Upcoming feature and rough roadmap:
+* MPRIS support
 * Local Playback Stats & Listening History
 * EQ / Audio DSP
 * Discord Rich Presence

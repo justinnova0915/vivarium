@@ -6,7 +6,7 @@ import { drawGrooveCanvas, drawLabelCanvas, easeInOutCubic, easeOutCubic, makeSh
 export type Spin = { angle: number; speed: number; scrubbing: boolean };
 export const platterRadius = (w: number, h: number) => Math.min(w, h) * 0.34;
 
-const DEPTH = 14;
+const DEPTH = 10;
 const PLATTER_TOP = -9;
 const LIFT = 260;
 const RPM = (100 / 3) * (Math.PI / 30);
@@ -172,12 +172,24 @@ function Faceplate({ R }: { R: number }) {
   return (
     <group>
       {/* Unlit, so it matches the background exactly */}
-      <mesh geometry={face} castShadow renderOrder={0}>
-        <meshBasicMaterial color="#e8e7e3" shadowSide={THREE.DoubleSide} />
+      <mesh geometry={face} renderOrder={0}>
+        <meshBasicMaterial color="#e8e7e3" />
+      </mesh>
+      {/* Invisible rim shadow caster: only a band around the well, under the surface */}
+      <mesh position={[0, 0, -4]} castShadow>
+        <ringGeometry args={[R, R + 80, 160]} />
+        <meshBasicMaterial colorWrite={false} depthWrite={false} shadowSide={THREE.DoubleSide} />
       </mesh>
       {/* Unlit faces can't receive shadows, so this invisible layer draws them */}
-      <mesh geometry={face} position={[0, 0, 0.02]} receiveShadow renderOrder={1}>
-        <shadowMaterial transparent opacity={0.18} depthWrite={false} depthTest={false} />
+      <mesh geometry={face} position={[0, 0, 0.03]} receiveShadow renderOrder={1}>
+        <shadowMaterial
+          transparent
+          opacity={0.22}
+          depthWrite={false}
+          polygonOffset
+          polygonOffsetFactor={-1}
+          polygonOffsetUnits={-1}
+        />
       </mesh>
       {/* Walls of the platter well only: a flat face has no outer edge to show up as a line */}
       <mesh position={[0, 0, -DEPTH / 2]} rotation={[Math.PI / 2, 0, 0]} receiveShadow>
@@ -413,7 +425,7 @@ function World(p: WorldProps) {
         castShadow
         shadow-mapSize={[2048, 2048]}
         shadow-bias={-0.0004}
-        shadow-normalBias={0.6}
+        shadow-normalBias={0.05}
         shadow-camera-left={-b}
         shadow-camera-right={b}
         shadow-camera-top={b}
