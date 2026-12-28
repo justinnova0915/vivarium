@@ -22,6 +22,104 @@ const TICKS: Array<{ label: string; pos: number; hot?: boolean; major?: boolean 
   { label: "+3", pos: 1.0, hot: true, major: true },
 ];
 
+function drawDialBg(g: CanvasRenderingContext2D, ox: number, label: string) {
+  const cx = ox + DIAL_W / 2;
+  const cy = 96; // pivot sits cleanly above bottom edge
+  const rArc = 66;
+  const hotPos = 0.68;
+  const hotAng = START_ANG + hotPos * SWEEP;
+
+  // Base arc (-20 to -3)
+  g.lineWidth = 1.25;
+  g.strokeStyle = "rgba(23,23,22,.28)";
+  g.beginPath();
+  g.arc(cx, cy, rArc, START_ANG, hotAng);
+  g.stroke();
+
+  // Hot / red-zone arc (-3 to +3)
+  g.lineWidth = 2;
+  g.strokeStyle = "#ff4f1f";
+  g.beginPath();
+  g.arc(cx, cy, rArc, hotAng, END_ANG);
+  g.stroke();
+
+  // Ticks & labels (placed outside the arc so needle never overlaps them)
+  g.font = '500 7.5px "JetBrains Mono", ui-monospace, monospace';
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+
+  for (const t of TICKS) {
+    const a = START_ANG + t.pos * SWEEP;
+    const rIn = rArc - (t.major ? 4 : 2.5);
+    const rOut = rArc + (t.major ? 3.5 : 2);
+    g.strokeStyle = t.hot ? "#ff4f1f" : "rgba(23,23,22,.65)";
+    g.lineWidth = t.major ? 1.25 : 1;
+    g.beginPath();
+    g.moveTo(cx + Math.cos(a) * rIn, cy + Math.sin(a) * rIn);
+    g.lineTo(cx + Math.cos(a) * rOut, cy + Math.sin(a) * rOut);
+    g.stroke();
+
+    if (t.major || t.label === "-5") {
+      const rTxt = rArc + 12;
+      g.fillStyle = t.hot ? "#ff4f1f" : "rgba(23,23,22,.55)";
+      g.fillText(t.label, cx + Math.cos(a) * rTxt, cy + Math.sin(a) * rTxt);
+    }
+  }
+
+  // Subtle bottom hairline rule + channel label tucked right beside the pivot
+  g.strokeStyle = "rgba(23,23,22,.14)";
+  g.lineWidth = 1;
+  g.beginPath();
+  g.moveTo(ox + 8, cy - 1);
+  g.lineTo(ox + DIAL_W - 8, cy - 1);
+  g.stroke();
+
+  g.fillStyle = "rgba(23,23,22,.55)";
+  g.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
+  g.textAlign = "left";
+  g.textBaseline = "bottom";
+  g.fillText(label, ox + 8, cy - 6);
+}
+
+function drawNeedle(
+  g: CanvasRenderingContext2D,
+  ox: number,
+  level: number,
+  peak: number
+) {
+  const cx = ox + DIAL_W / 2;
+  const cy = 96;
+  const rArc = 66;
+  const rNeedle = 61; // stops cleanly just inside the arc
+  const hotPos = 0.68;
+
+  // Peak-hold tick on the arc
+  if (peak > 0.02) {
+    const pa = START_ANG + peak * SWEEP;
+    g.strokeStyle = "#ff4f1f";
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(cx + Math.cos(pa) * (rArc - 4), cy + Math.sin(pa) * (rArc - 4));
+    g.lineTo(cx + Math.cos(pa) * (rArc + 4), cy + Math.sin(pa) * (rArc + 4));
+    g.stroke();
+  }
+
+  // Needle
+  const na = START_ANG + level * SWEEP;
+  g.strokeStyle = level >= hotPos ? "#ff4f1f" : "#171716";
+  g.lineWidth = 1.5;
+  g.beginPath();
+  g.moveTo(cx, cy - 1);
+  g.lineTo(cx + Math.cos(na) * rNeedle, cy + Math.sin(na) * rNeedle);
+  g.stroke();
+
+  // Clean pivot dot
+  g.fillStyle = "#171716";
+  g.beginPath();
+  g.arc(cx, cy - 1, 2.5, 0, Math.PI * 2);
+  g.fill();
+}
+
 export default function StereoMeters({
   graph,
   analysis,
@@ -34,6 +132,8 @@ export default function StereoMeters({
   s: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgKeyRef = useRef("");
   const sRef = useRef(s);
   sRef.current = s;
 
@@ -43,6 +143,8 @@ export default function StereoMeters({
   const pkR = useRef(0);
   const holdL = useRef(0);
   const holdR = useRef(0);
+  const tLBuf = useRef(new Uint8Array(0));
+  const tRBuf = useRef(new Uint8Array(0));
 
   useEffect(() => {
     let raf = 0;
@@ -63,110 +165,35 @@ export default function StereoMeters({
       return Math.max(0, Math.min(1, (db + 24) / 27));
     };
 
-    const drawDial = (
-      g: CanvasRenderingContext2D,
-      ox: number,
-      label: string,
-      level: number,
-      peak: number
-    ) => {
-      const cx = ox + DIAL_W / 2;
-      const cy = 96; // pivot sits cleanly above bottom edge
-      const rArc = 66;
-      const rNeedle = 61; // stops cleanly just inside the arc
-
-      // Base arc (-20 to -3)
-      const hotPos = 0.68;
-      const hotAng = START_ANG + hotPos * SWEEP;
-
-      g.lineWidth = 1.25;
-      g.strokeStyle = "rgba(23,23,22,.28)";
-      g.beginPath();
-      g.arc(cx, cy, rArc, START_ANG, hotAng);
-      g.stroke();
-
-      // Hot / red-zone arc (-3 to +3)
-      g.lineWidth = 2;
-      g.strokeStyle = "#ff4f1f";
-      g.beginPath();
-      g.arc(cx, cy, rArc, hotAng, END_ANG);
-      g.stroke();
-
-      // Ticks & labels (placed outside the arc so needle never overlaps them)
-      g.font = '500 7.5px "JetBrains Mono", ui-monospace, monospace';
-      g.textAlign = "center";
-      g.textBaseline = "middle";
-
-      for (const t of TICKS) {
-        const a = START_ANG + t.pos * SWEEP;
-        const rIn = rArc - (t.major ? 4 : 2.5);
-        const rOut = rArc + (t.major ? 3.5 : 2);
-        g.strokeStyle = t.hot ? "#ff4f1f" : "rgba(23,23,22,.65)";
-        g.lineWidth = t.major ? 1.25 : 1;
-        g.beginPath();
-        g.moveTo(cx + Math.cos(a) * rIn, cy + Math.sin(a) * rIn);
-        g.lineTo(cx + Math.cos(a) * rOut, cy + Math.sin(a) * rOut);
-        g.stroke();
-
-        if (t.major || t.label === "-5") {
-          const rTxt = rArc + 12;
-          g.fillStyle = t.hot ? "#ff4f1f" : "rgba(23,23,22,.55)";
-          g.fillText(t.label, cx + Math.cos(a) * rTxt, cy + Math.sin(a) * rTxt);
-        }
-      }
-
-      // Peak-hold tick on the arc
-      if (peak > 0.02) {
-        const pa = START_ANG + peak * SWEEP;
-        g.strokeStyle = "#ff4f1f";
-        g.lineWidth = 2;
-        g.beginPath();
-        g.moveTo(cx + Math.cos(pa) * (rArc - 4), cy + Math.sin(pa) * (rArc - 4));
-        g.lineTo(cx + Math.cos(pa) * (rArc + 4), cy + Math.sin(pa) * (rArc + 4));
-        g.stroke();
-      }
-
-      // Subtle bottom hairline rule + channel label tucked right beside the pivot
-      g.strokeStyle = "rgba(23,23,22,.14)";
-      g.lineWidth = 1;
-      g.beginPath();
-      g.moveTo(ox + 8, cy - 1);
-      g.lineTo(ox + DIAL_W - 8, cy - 1);
-      g.stroke();
-
-      g.fillStyle = "rgba(23,23,22,.55)";
-      g.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
-      g.textAlign = "left";
-      g.textBaseline = "bottom";
-      g.fillText(label, ox + 8, cy - 6);
-
-      // Needle
-      const na = START_ANG + level * SWEEP;
-      g.strokeStyle = level >= hotPos ? "#ff4f1f" : "#171716";
-      g.lineWidth = 1.5;
-      g.beginPath();
-      g.moveTo(cx, cy - 1);
-      g.lineTo(cx + Math.cos(na) * rNeedle, cy + Math.sin(na) * rNeedle);
-      g.stroke();
-
-      // Clean pivot dot
-      g.fillStyle = "#171716";
-      g.beginPath();
-      g.arc(cx, cy - 1, 2.5, 0, Math.PI * 2);
-      g.fill();
-    };
-
     const drawFrame = () => {
       const c = canvasRef.current;
       if (!c) return false;
       const d = (devicePixelRatio || 1) * sRef.current;
-      if (c.width !== Math.round(WIDTH * d)) {
-        c.width = Math.round(WIDTH * d);
-        c.height = Math.round(HEIGHT * d);
+      const cw = Math.round(WIDTH * d);
+      const ch = Math.round(HEIGHT * d);
+      if (c.width !== cw || c.height !== ch) {
+        c.width = cw;
+        c.height = ch;
       }
+
+      const bgKey = `${cw}x${ch}`;
+      if (!bgCanvasRef.current || bgKeyRef.current !== bgKey) {
+        const bg = document.createElement("canvas");
+        bg.width = cw;
+        bg.height = ch;
+        const bgg = bg.getContext("2d")!;
+        bgg.setTransform(d, 0, 0, d, 0, 0);
+        drawDialBg(bgg, 0, "L");
+        drawDialBg(bgg, DIAL_W + DIAL_GAP, "R");
+        bgCanvasRef.current = bg;
+        bgKeyRef.current = bgKey;
+      }
+
       const g = c.getContext("2d")!;
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.clearRect(0, 0, cw, ch);
+      g.drawImage(bgCanvasRef.current, 0, 0);
       g.setTransform(d, 0, 0, d, 0, 0);
-      g.clearRect(0, 0, WIDTH, HEIGHT);
 
       const nat = analysis?.current;
       const gr = graph.current;
@@ -178,12 +205,12 @@ export default function StereoMeters({
           targetL = toMeterPos(nat.level_l * 1.414);
           targetR = toMeterPos(nat.level_r * 1.414);
         } else if (gr) {
-          const tL = new Uint8Array(gr.anL.fftSize);
-          const tR = new Uint8Array(gr.anR.fftSize);
-          gr.anL.getByteTimeDomainData(tL);
-          gr.anR.getByteTimeDomainData(tR);
-          targetL = toMeterPos(rms(tL) * 1.414);
-          targetR = toMeterPos(rms(tR) * 1.414);
+          if (tLBuf.current.length !== gr.anL.fftSize) tLBuf.current = new Uint8Array(gr.anL.fftSize);
+          if (tRBuf.current.length !== gr.anR.fftSize) tRBuf.current = new Uint8Array(gr.anR.fftSize);
+          gr.anL.getByteTimeDomainData(tLBuf.current);
+          gr.anR.getByteTimeDomainData(tRBuf.current);
+          targetL = toMeterPos(rms(tLBuf.current) * 1.414);
+          targetR = toMeterPos(rms(tRBuf.current) * 1.414);
         }
       }
 
@@ -207,8 +234,8 @@ export default function StereoMeters({
         pkR.current = Math.max(0, pkR.current - 0.012);
       }
 
-      drawDial(g, 0, "L", lvL.current, pkL.current);
-      drawDial(g, DIAL_W + DIAL_GAP, "R", lvR.current, pkR.current);
+      drawNeedle(g, 0, lvL.current, pkL.current);
+      drawNeedle(g, DIAL_W + DIAL_GAP, lvR.current, pkR.current);
 
       return active || lvL.current > 0 || lvR.current > 0 || pkL.current > 0 || pkR.current > 0;
     };

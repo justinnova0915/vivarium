@@ -53,18 +53,26 @@ export function Instruments(p: {
   const meter = useRef<HTMLCanvasElement>(null);
   const phase = useRef<HTMLCanvasElement>(null);
   const scope = useRef<HTMLCanvasElement>(null);
+  const phaseBgRef = useRef<HTMLCanvasElement | null>(null);
+  const phaseBgKeyRef = useRef("");
   const lv = useRef<number[]>(Array(16).fill(0));
+  const litCounts = useRef<number[]>(Array(16).fill(0));
+  const fBuf = useRef(new Uint8Array(0));
+  const tBuf = useRef(new Uint8Array(0));
+  const tLBuf = useRef(new Uint8Array(0));
+  const tRBuf = useRef(new Uint8Array(0));
   const sRef = useRef(s);
   sRef.current = s;
-  const lastTick = useRef(0);
+  const lastTick = useRef(-1);
 
   useEffect(() => {
     let raf = 0;
-    const fit = (c: HTMLCanvasElement, cw: number, ch: number) => {
-      const d = (devicePixelRatio || 1) * sRef.current;
-      if (c.width !== Math.round(cw * d)) {
-        c.width = Math.round(cw * d);
-        c.height = Math.round(ch * d);
+    const fit = (c: HTMLCanvasElement, cw: number, ch: number, d: number) => {
+      const pw = Math.round(cw * d);
+      const ph = Math.round(ch * d);
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
       }
       const g = c.getContext("2d")!;
       g.setTransform(d, 0, 0, d, 0, 0);
@@ -74,24 +82,28 @@ export function Instruments(p: {
 
     const drawFrame = () => {
       if (!meter.current || !phase.current || !scope.current) return false;
+      const d = (devicePixelRatio || 1) * sRef.current;
       const nat = analysis?.current;
       const gr = graph.current;
       const an = gr?.an;
-      const mg = fit(meter.current, 112, 168);
-      const pg = fit(phase.current, 112, 112);
-      const sg = fit(scope.current, 240, 64);
-
-      const f = new Uint8Array(active && !nat && an ? an.frequencyBinCount : 0);
-      const t = new Uint8Array(active && !nat && an ? an.fftSize : 0);
-      const tL = new Uint8Array(active && !nat && gr ? gr.anL.fftSize : 0);
-      const tR = new Uint8Array(active && !nat && gr ? gr.anR.fftSize : 0);
+      const mg = fit(meter.current, 112, 168, d);
+      const pg = fit(phase.current, 112, 112, d);
+      const sg = fit(scope.current, 240, 64, d);
 
       if (active && !nat && an && gr) {
-        an.getByteFrequencyData(f);
-        an.getByteTimeDomainData(t);
-        gr.anL.getByteTimeDomainData(tL);
-        gr.anR.getByteTimeDomainData(tR);
+        if (fBuf.current.length !== an.frequencyBinCount) fBuf.current = new Uint8Array(an.frequencyBinCount);
+        if (tBuf.current.length !== an.fftSize) tBuf.current = new Uint8Array(an.fftSize);
+        if (tLBuf.current.length !== gr.anL.fftSize) tLBuf.current = new Uint8Array(gr.anL.fftSize);
+        if (tRBuf.current.length !== gr.anR.fftSize) tRBuf.current = new Uint8Array(gr.anR.fftSize);
+        an.getByteFrequencyData(fBuf.current);
+        an.getByteTimeDomainData(tBuf.current);
+        gr.anL.getByteTimeDomainData(tLBuf.current);
+        gr.anR.getByteTimeDomainData(tRBuf.current);
       }
+      const f = fBuf.current;
+      const t = tBuf.current;
+      const tL = tLBuf.current;
+      const tR = tRBuf.current;
 
       let anyLit = false;
       for (let b = 0; b < 16; b++) {
@@ -109,26 +121,64 @@ export function Instruments(p: {
         }
         lv.current[b] = Math.max(v, lv.current[b] - 0.025);
         if (lv.current[b] > 0) anyLit = true;
-        const lit = Math.round(Math.pow(lv.current[b], 1.4) * 24);
-        for (let k = 0; k < 24; k++) {
-          mg.fillStyle = k < lit ? (k >= 21 ? "#ff4f1f" : "#171716") : "rgba(23,23,22,.12)";
-          mg.fillRect(b * 7, 168 - (k + 1) * 7 + 1, 5, 5);
+        litCounts.current[b] = Math.round(Math.pow(lv.current[b], 1.4) * 24);
+      }
+
+      // Batch LED fillRect calls by color
+      mg.fillStyle = "rgba(23,23,22,.12)";
+      for (let b = 0; b < 16; b++) {
+        const lit = litCounts.current[b];
+        const x = b * 7;
+        for (let k = lit; k < 24; k++) {
+          mg.fillRect(x, 168 - (k + 1) * 7 + 1, 5, 5);
+        }
+      }
+      mg.fillStyle = "#171716";
+      for (let b = 0; b < 16; b++) {
+        const lit = Math.min(21, litCounts.current[b]);
+        const x = b * 7;
+        for (let k = 0; k < lit; k++) {
+          mg.fillRect(x, 168 - (k + 1) * 7 + 1, 5, 5);
+        }
+      }
+      mg.fillStyle = "#ff4f1f";
+      for (let b = 0; b < 16; b++) {
+        const lit = litCounts.current[b];
+        if (lit > 21) {
+          const x = b * 7;
+          for (let k = 21; k < lit; k++) {
+            mg.fillRect(x, 168 - (k + 1) * 7 + 1, 5, 5);
+          }
         }
       }
 
-      pg.strokeStyle = "rgba(23,23,22,.14)";
-      pg.lineWidth = 1;
-      pg.strokeRect(0.5, 0.5, 111, 111);
-      pg.beginPath();
-      pg.moveTo(56, 0); pg.lineTo(56, 112);
-      pg.moveTo(0, 56); pg.lineTo(112, 56);
-      pg.stroke();
-      pg.setLineDash([2, 3]);
-      pg.beginPath();
-      pg.moveTo(0, 0); pg.lineTo(112, 112);
-      pg.moveTo(112, 0); pg.lineTo(0, 112);
-      pg.stroke();
-      pg.setLineDash([]);
+      // Cached static phase background
+      const pKey = `${phase.current.width}x${phase.current.height}`;
+      if (!phaseBgRef.current || phaseBgKeyRef.current !== pKey) {
+        const bg = document.createElement("canvas");
+        bg.width = phase.current.width;
+        bg.height = phase.current.height;
+        const bgg = bg.getContext("2d")!;
+        bgg.setTransform(d, 0, 0, d, 0, 0);
+        bgg.strokeStyle = "rgba(23,23,22,.14)";
+        bgg.lineWidth = 1;
+        bgg.strokeRect(0.5, 0.5, 111, 111);
+        bgg.beginPath();
+        bgg.moveTo(56, 0); bgg.lineTo(56, 112);
+        bgg.moveTo(0, 56); bgg.lineTo(112, 56);
+        bgg.stroke();
+        bgg.setLineDash([2, 3]);
+        bgg.beginPath();
+        bgg.moveTo(0, 0); bgg.lineTo(112, 112);
+        bgg.moveTo(112, 0); bgg.lineTo(0, 112);
+        bgg.stroke();
+        bgg.setLineDash([]);
+        phaseBgRef.current = bg;
+        phaseBgKeyRef.current = pKey;
+      }
+      pg.setTransform(1, 0, 0, 1, 0, 0);
+      pg.drawImage(phaseBgRef.current, 0, 0);
+      pg.setTransform(d, 0, 0, d, 0, 0);
 
       if (active && nat && nat.wave_l.length) {
         pg.strokeStyle = "rgba(23,23,22,.75)";
@@ -184,9 +234,13 @@ export function Instruments(p: {
       sg.stroke();
 
       if (active) {
-        const now = performance.now();
-        if (now - lastTick.current >= 100) {
-          lastTick.current = now;
+        const dur = nat ? nat.duration : (audio.duration || 0);
+        const el = nat ? nat.position : (audio.currentTime || 0);
+        const trackFrac = dur ? Math.min(1, el / dur) : 0;
+        const globalFrac = trackStartFrac + trackFrac * trackSpanFrac;
+        const curIdx = Math.floor(globalFrac * 120);
+        if (curIdx !== lastTick.current) {
+          lastTick.current = curIdx;
           tick();
         }
       }
@@ -202,7 +256,7 @@ export function Instruments(p: {
 
     loop();
     return () => cancelAnimationFrame(raf);
-  }, [graph, analysis, active, s]);
+  }, [graph, analysis, active, s, audio, trackStartFrac, trackSpanFrac]);
 
   const nat = analysis?.current;
   const dur = nat ? nat.duration : (audio.duration || 0);
