@@ -9,6 +9,7 @@ interface DiscordTrackInfo {
   elapsedSecs: number;
   isPlaying: boolean;
   scrubTick: number;
+  artPath: string | null;
 }
 
 export function useDiscordPresence(track: DiscordTrackInfo | null) {
@@ -25,8 +26,9 @@ export function useDiscordPresence(track: DiscordTrackInfo | null) {
       durationSecs: track.durationSecs,
       elapsedSecs: track.elapsedSecs,
       isPlaying: track.isPlaying,
+      artPath: track.artPath,
     }).catch(() => {
-      // pen pen pen
+      // Silently ignore if Discord isn't running
     });
   }, [
     track?.title,
@@ -35,5 +37,6 @@ export function useDiscordPresence(track: DiscordTrackInfo | null) {
     track?.durationSecs,
     track?.isPlaying,
     track?.scrubTick,
+    track?.artPath,
   ]);
 }

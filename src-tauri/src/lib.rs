@@ -12,6 +12,8 @@ use tauri::{ipc::Response, AppHandle, Emitter, Manager, State};
 #[derive(Default)]
 struct Allowed(Mutex<Vec<PathBuf>>);
 
+static RESOLVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let d = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("art");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -247,6 +249,51 @@ fn audio_analysis(player: State<'_, audio::AudioPlayer>) -> tauri::ipc::Response
     tauri::ipc::Response::new(out)
 }
 
+#[tauri::command]
+async fn resolve_discography(app: AppHandle) -> Result<Vec<core::TrackInfo>, String> {
+    if RESOLVING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        println!("[discog] already running, skipping duplicate call");
+        let file = library_file(&app)?;
+        return Ok(library::sorted_tracks(&library::load(&file)));
+    }
+
+    let file = library_file(&app)?;
+    let mut tracks: Vec<core::TrackInfo> = {
+        let store = library::load(&file);
+        store.tracks.values().cloned().collect()
+    };
+
+    let checkpoint_file = file.clone();
+    core::resolve_library_discography(&mut tracks, |updated| {
+        let mut store = library::load(&checkpoint_file);
+        for t in updated {
+            let key = library::norm_key(std::path::Path::new(&t.path));
+            if store.tracks.contains_key(&key) {
+                store.tracks.insert(key, t.clone());
+            }
+        }
+        let _ = library::save(&checkpoint_file, &store);
+    })
+    .await;
+
+    let sorted = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<core::TrackInfo>, String> {
+        let mut store = library::load(&file);
+        for t in tracks {
+            let key = library::norm_key(std::path::Path::new(&t.path));
+            if store.tracks.contains_key(&key) {
+                store.tracks.insert(key, t);
+            }
+        }
+        library::save(&file, &store)?;
+        Ok(library::sorted_tracks(&store))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    RESOLVING.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok(sorted)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -272,6 +319,7 @@ pub fn run() {
             add_folder,
             remove_folder,
             scan_folder,
+            resolve_discography,
             read_file,
             fetch_art,
             import_art,

@@ -83,6 +83,6 @@ pub fn save(file: &Path, store: &LibraryStore) -> Result<(), String> {
 
 pub fn sorted_tracks(store: &LibraryStore) -> Vec<TrackInfo> {
     let mut v: Vec<TrackInfo> = store.tracks.values().cloned().collect();
-    v.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    v.sort_by(crate::core::compare_tracks);
     v
 }

@@ -80,3 +80,7 @@ export const audioAnalysis = async (): Promise<AudioAnalysis> => {
     spectrum: f.subarray(1270, 1286),
   };
 };
+
+export function resolveDiscography() {
+  return invoke<RawTrack[]>("resolve_discography");
+}

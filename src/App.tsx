@@ -39,6 +39,7 @@ import {
   importArt,
   loadLibrary,
   pickFolder,
+  resolveDiscography,
 } from "./lib/tauri";
 import type { AudioAnalysis, RawTrack } from "./lib/tauri";
 import Lyrics from "./hud/Lyrics";
@@ -80,8 +81,7 @@ const SETTLE_LISTEN_MS = 700; // HUD modules lock in sequentially after settling
 const releaseId = (a: AlbumGroup) => `rel:${a.name}:${a.tracks[0]?.key ?? ""}`;
 
 function toTracks(raws: RawTrack[]): Track[] {
-  const rs = [...raws].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-  return rs.map((r, i) => {
+  return raws.map((r, i) => {
     const p = parseName(r.title || r.file_name);
     const ext = (r.path.split(".").pop() || "").toLowerCase();
     return {
@@ -133,6 +133,14 @@ export default function App() {
   const nativeEndedHandled = useRef(false);
   const nextRef = useRef<() => void>(() => {});
   const invalidateSceneRef = useRef<(() => void) | null>(null);
+
+  const runDiscographyResolve = useCallback(() => {
+    resolveDiscography()
+      .then((updated) => {
+        if (updated.length) setLib(toTracks(updated));
+      })
+      .catch((err) => console.error("discography resolve failed:", err));
+  }, []);
 
   useEffect(() => {
     const update = () => setFocused(!document.hidden);
@@ -284,6 +292,10 @@ export default function App() {
     return { title: m.title ?? t.title, artist: m.artist ?? t.artist, feat: m.feat ?? t.feat };
   };
   const ci = cur ? info(cur) : null;
+  const activeArtPath = curItem?.tracks[0]
+    ? meta[curItem.tracks[0].key]?.art ?? curItem.tracks[0].art ?? null
+    : null;
+
   useDiscordPresence(
     cur && ci
       ? {
@@ -294,6 +306,7 @@ export default function App() {
           elapsedSecs: IS_LINUX ? nativeState.current.position : audio.currentTime || 0,
           isPlaying: playing,
           scrubTick,
+          artPath: activeArtPath,
         }
       : null
   );
@@ -348,10 +361,13 @@ export default function App() {
   useEffect(() => {
     loadLibrary()
       .then((raws) => {
-        if (raws.length) ingest(raws, false);
+        if (raws.length) {
+          ingest(raws, false);
+          runDiscographyResolve();
+        }
       })
       .catch(() => {});
-  }, []);
+  }, [runDiscographyResolve]);
 
   useEffect(() => {
     let un: (() => void) | undefined;
@@ -836,6 +852,7 @@ export default function App() {
       const dir = await pickFolder();
       if (!dir) return;
       ingest(await addFolder(dir), true);
+      runDiscographyResolve();
     } catch (err) {
       console.error("Native loader error:", err);
       setNote(`Native loader failed: ${String(err)}`);
@@ -868,6 +885,7 @@ export default function App() {
     try {
       const updated = await addFolder(done.dir);
       setLib(toTracks(updated));
+      runDiscographyResolve();
     } catch (err) {
       setNote(`Saved, but the library didn't refresh: ${String(err)}`);
     }
