@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { CSSProperties } from "react";
 import * as THREE from "three";
 import { Button } from "../components/Button";
+import type { AlbumGroup } from "../library/types";
 import {
   drawCroppedArt,
   drawGrooveCanvas,
@@ -93,7 +94,8 @@ type Props = {
   onPlayTrackNext?: (track: InspectTrack) => void;
   onAddTrackQueue?: (track: InspectTrack) => void;
   onRemove?: () => void;
-  existingAlbums?: AlbumOption[];
+  albums?: AlbumGroup[];
+  arts?: Record<string, string>;
   onSaveAlbum?: (album: string | null, lock: boolean, trackPaths: string[]) => Promise<void> | void;
 };
 
@@ -1002,6 +1004,7 @@ function InspectScene(p: {
   wheelSlots: WindowSlot[];
   focusIdx: number;
   wheelGoalRef: React.MutableRefObject<number>;
+  hoverAlbumRef: React.MutableRefObject<string | null>;
   onToggleTrack: (key: string) => void;
   onSelectFocus: (idx: number) => void;
   onHoverSlotChange: (idx: number | null) => void;
@@ -1025,6 +1028,7 @@ function InspectScene(p: {
     wheelSlots,
     focusIdx,
     wheelGoalRef,
+    hoverAlbumRef,
   } = p;
   const { camera, size, scene, gl, invalidate } = useThree();
   const rootRef = useRef<THREE.Group>(null);
@@ -2420,10 +2424,14 @@ function InspectScene(p: {
               grooveTex={grooveTex}
               sheenTex={sheenTex}
               onFocus={(idx) => {
+                const s = wheelSlots.find((w) => w.index === idx)?.slot;
+                if (s) hoverAlbumRef.current = s.album;
                 pRef.current.onSelectFocus(idx);
                 wheelGoalRef.current = idx;
               }}
               onHover={(idx) => {
+                const s = idx === null ? null : wheelSlots.find((w) => w.index === idx)?.slot;
+                hoverAlbumRef.current = s ? s.album : null;
                 setHoveredSlot(idx);
                 pRef.current.onHoverSlotChange(idx);
               }}
@@ -2436,7 +2444,15 @@ function InspectScene(p: {
 }
 
 export default function Inspect(p: Props) {
-  const { item, origin, getOrigin, onSourceHidden, fmt, existingAlbums = [] } = p;
+  const {
+    item,
+    origin,
+    getOrigin,
+    onSourceHidden,
+    fmt,
+    albums = [],
+    arts = {},
+  } = p;
 
   const [displayItem, setDisplayItem] = useState<InspectItem | null>(item);
   const [phase, setPhase] = useState<InspectPhase>(item ? "enter" : "closed");
@@ -2456,6 +2472,7 @@ export default function Inspect(p: Props) {
   const editorScrollRef = useRef(0);
   const wheelGoalRef = useRef(0);
   const hoverSlotRef = useRef<number | null>(null);
+  const hoverAlbumRef = useRef<string | null>(null);
   const busyRef = useRef(false);
 
   const pRef = useRef(p);
@@ -2501,6 +2518,8 @@ export default function Inspect(p: Props) {
         setQuery("");
         setFocusIdx(0);
         wheelGoalRef.current = 0;
+        hoverSlotRef.current = null;
+        hoverAlbumRef.current = null;
         editorScrollRef.current = 0;
         closingRef.current = false;
         keepSourceHiddenRef.current = false;
@@ -2533,21 +2552,60 @@ export default function Inspect(p: Props) {
 
   const slots = useMemo<Slot[]>(() => {
     const map = new Map<string, Slot>();
-    for (const a of existingAlbums) {
-      const id = norm(a.album);
+
+    for (const a of albums ?? []) {
+      const id = a.name.trim();
       if (!id) continue;
-      if (activeItem.kind === "release" && id === norm(activeItem.title)) continue;
-      if (!map.has(id)) map.set(id, { album: a.album, sub: a.artist, art: a.art });
+
+      // Exclude only the exact source album.
+      if (id === activeItem.title.trim()) continue;
+
+      if (!map.has(id)) {
+        const first = a.tracks[0];
+        const artKey = a.tracks.find((t) => arts?.[t.key])?.key ?? first?.key;
+
+        map.set(id, {
+          album: a.name,
+          sub: first?.artist ?? "",
+          art: artKey ? arts?.[artKey] ?? null : null,
+        });
+      }
     }
+
     const q = norm(query);
+
     const list = [...map.values()]
-      .filter((s) => !q || norm(s.album).includes(q) || norm(s.sub).includes(q))
+      .filter((s) => {
+        if (!q) return true;
+
+        const album = (albums ?? []).find((a) => a.name === s.album);
+
+        return (
+          norm(s.album).includes(q) ||
+          album?.tracks.some(
+            (t) =>
+              norm(t.artist).includes(q) ||
+              norm(t.title).includes(q)
+          )
+        );
+      })
       .sort((a, b) => a.album.localeCompare(b.album));
-    if (q && !map.has(q) && query.trim() !== activeItem.title) {
-      list.push({ album: query.trim(), sub: "New album", isNew: true });
+
+    // Preserve the New album option.
+    if (
+      q &&
+      ![...map.keys()].some((name) => norm(name) === q) &&
+      query.trim() !== activeItem.title
+    ) {
+      list.push({
+        album: query.trim(),
+        sub: "New album",
+        isNew: true,
+      });
     }
+
     return list;
-  }, [existingAlbums, activeItem.kind, activeItem.title, query]);
+  }, [albums, arts, activeItem.title, query]);
 
   const editorTracks = useMemo(
     () => activeItem.tracks.filter((t) => !moved.has(t.key)),
@@ -2559,6 +2617,15 @@ export default function Inspect(p: Props) {
   );
   const clampedFocus = Math.max(0, Math.min(Math.max(0, slots.length - 1), focusIdx));
   const currentSlot = slots[clampedFocus];
+
+  const slotsRef = useRef(slots);
+  slotsRef.current = slots;
+  const currentSlotRef = useRef(currentSlot);
+  currentSlotRef.current = currentSlot;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const pickedRef = useRef(picked);
+  pickedRef.current = picked;
 
   const wheelSlots = useMemo<WindowSlot[]>(() => {
     if (!slots.length) return [];
@@ -2589,6 +2656,11 @@ export default function Inspect(p: Props) {
 
   const moveTracks = useCallback(
     async (album: string | null, keys: string[]) => {
+      if (album !== null) {
+        const cleaned = album.trim();
+        if (!cleaned || norm(cleaned) === norm(activeItem.title)) return;
+        album = cleaned;
+      }
       if (busyRef.current || !keys.length || !pRef.current.onSaveAlbum) return;
       busyRef.current = true;
       try {
@@ -2599,16 +2671,20 @@ export default function Inspect(p: Props) {
           keys.forEach((k) => next.delete(k));
           return next;
         });
+      } catch (err) {
+        console.error("[INSPECT_MOVE] onSaveAlbum threw:", err);
       } finally {
         busyRef.current = false;
       }
     },
-    [lock]
+    [activeItem.title, lock]
   );
 
   const startDragTracks = useCallback(
     (key: string, x0: number, y0: number) => {
-      const keys = selected.has(key) && picked.length ? picked : [key];
+      const sel = selectedRef.current;
+      const pk = pickedRef.current;
+      const keys = sel.has(key) && pk.length ? pk : [key];
       let active = false;
 
       const onMove = (ev: PointerEvent) => {
@@ -2628,16 +2704,23 @@ export default function Inspect(p: Props) {
           return;
         }
         lastDragEndRef.current = performance.now();
+        const latestSlots = slotsRef.current;
         const hovered = hoverSlotRef.current;
-        const target = hovered !== null ? slots[hovered] : currentSlot;
-        if (target) void moveTracks(target.album, keys);
+        const hoveredAlbum =
+          hovered !== null && hovered >= 0 && hovered < latestSlots.length
+            ? latestSlots[hovered].album
+            : hoverAlbumRef.current;
+        const targetAlbum = hoveredAlbum ?? currentSlotRef.current?.album ?? null;
+        if (!targetAlbum) return;
+        if (norm(targetAlbum) === norm(activeItem.title)) return;
+        void moveTracks(targetAlbum, keys);
       };
 
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onUp);
     },
-    [currentSlot, moveTracks, picked, selected, slots, toggleTrack]
+    [activeItem.title, moveTracks, toggleTrack]
   );
 
   const handleEnterComplete = useCallback(() => {
@@ -2832,6 +2915,7 @@ export default function Inspect(p: Props) {
             wheelSlots={wheelSlots}
             focusIdx={clampedFocus}
             wheelGoalRef={wheelGoalRef}
+            hoverAlbumRef={hoverAlbumRef}
             onToggleTrack={toggleTrack}
             onSelectFocus={setWheelGoal}
             onHoverSlotChange={(idx) => {
@@ -2893,7 +2977,7 @@ export default function Inspect(p: Props) {
             <div className="ae-target-bar">
               <Button
                 variant="go"
-                disabled={!currentSlot || !picked.length}
+                disabled={!currentSlot || !picked.length || norm(currentSlot.album) === norm(activeItem.title)}
                 onClick={() => currentSlot && void moveTracks(currentSlot.album, picked)}
               >
                 {picked.length ? `Move ${picked.length}` : "Select tracks"}
@@ -2934,6 +3018,8 @@ export default function Inspect(p: Props) {
                     setQuery("");
                     setFocusIdx(0);
                     wheelGoalRef.current = 0;
+                    hoverSlotRef.current = null;
+                    hoverAlbumRef.current = null;
                     editorScrollRef.current = 0;
                     setEditingAlbum(true);
                   }}

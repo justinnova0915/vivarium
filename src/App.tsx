@@ -11,7 +11,7 @@ import NewLibrary from "./library/Library";
 import type { LibraryRelease } from "./library/types";
 import "./library/Library.css";
 import Inspect from "./inspect/Inspect";
-import type { AlbumOption, InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./inspect/Inspect";
+import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./inspect/Inspect";
 import { Flap, FLAP_MAX } from "./components/Flap";
 import { FlyingDisc } from "./components/FlyingDisc";
 import type { Transfer } from "./components/FlyingDisc";
@@ -138,9 +138,10 @@ export default function App() {
   const runDiscographyResolve = useCallback(() => {
     resolveDiscography()
       .then((updated) => {
+        console.log("[ALBUM_MOVE] resolveDiscography returned:", updated.length);
         if (updated.length) setLib(toTracks(updated));
       })
-      .catch((err) => console.error("discography resolve failed:", err));
+      .catch((err) => console.error("[ALBUM_MOVE] discography resolve failed:", err));
   }, []);
 
   useEffect(() => {
@@ -262,7 +263,7 @@ export default function App() {
       setPhase("exit-listen");
       phaseTimer.current = window.setTimeout(() => {
         setPhase("blank-to-library");
-        setView("library"); // swap happens on the blank screen
+        setView("library");
         phaseTimer.current = window.setTimeout(() => {
           setPhase("enter-library");
           phaseTimer.current = window.setTimeout(() => {
@@ -274,9 +275,9 @@ export default function App() {
       setPhase("exit-library");
       setView("listen");
       phaseTimer.current = window.setTimeout(() => {
-        setPhase("enter-listen"); // turntable settles empty into center
+        setPhase("enter-listen");
         phaseTimer.current = window.setTimeout(() => {
-          setSceneHoldNull(false); // new disc drops onto the empty platter
+          setSceneHoldNull(false);
           setPhase("settle-listen");
           phaseTimer.current = window.setTimeout(() => {
             setPhase("listen");
@@ -375,22 +376,24 @@ export default function App() {
     let unChanged: (() => void) | undefined;
     let unDiscog: (() => void) | undefined;
 
-    const refresh = () => {
+    const refresh = (evName: string) => {
+      console.log("[ALBUM_MOVE] event fired:", evName, "inspected:", inspectedRef.current?.source === "library" ? inspectedRef.current.albumName : null);
       loadLibrary()
         .then((raws) => {
+          console.log("[ALBUM_MOVE] event loadLibrary -> tracks:", raws.length);
           if (!dead) setLib(toTracks(raws));
         })
-        .catch(() => {});
+        .catch((err) => console.error("[ALBUM_MOVE] event loadLibrary failed:", err));
     };
 
-    listen("library-changed", refresh)
+    listen("library-changed", () => refresh("library-changed"))
       .then((u) => {
         if (dead) u();
         else unChanged = u;
       })
       .catch(() => {});
 
-    listen("discography-updated", refresh)
+    listen("discography-updated", () => refresh("discography-updated"))
       .then((u) => {
         if (dead) u();
         else unDiscog = u;
@@ -777,24 +780,6 @@ export default function App() {
     return [...m].map(([name, tracks]) => ({ name, tracks }));
   }, [lib]);
 
-  const existingAlbums = useMemo<AlbumOption[]>(() => {
-    const seen = new Set<string>();
-    const out: AlbumOption[] = [];
-    for (const a of albums) {
-      const key = a.name.trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      const first = a.tracks[0];
-      const artKey = a.tracks.find((t) => arts[t.key])?.key ?? first?.key;
-      out.push({
-        album: a.name,
-        artist: first ? info(first).artist : "",
-        art: artKey ? arts[artKey] ?? null : null,
-      });
-    }
-    return out;
-  }, [albums, arts]);
-
   const libraryReleases = useMemo<LibraryRelease[]>(() => {
     return albums.map((a) => {
       const first = a.tracks[0];
@@ -1127,27 +1112,54 @@ export default function App() {
     };
   }, [inspected, inspectedAlbum, inspectedQueueItem, inspectedQueueIdx, queue, idx, safeTrackIdx, curItem?.id, arts, meta]);
 
-  const handleInspectSaveAlbum = async (album: string | null, lock: boolean) => {
+  const handleInspectSaveAlbum = async (album: string | null, lock: boolean, trackPaths: string[]) => {
+    console.log("[ALBUM_MOVE] start", {
+      inspectedAlbumName: inspectedAlbum?.name,
+      inspectedAlbumCount: inspectedAlbum?.tracks.length,
+      album,
+      lock,
+      trackPaths,
+    });
     if (!inspectedAlbum || !inspectedAlbum.tracks.length) return;
+    const targetSet = new Set(trackPaths);
+    const targets = trackPaths.length
+      ? inspectedAlbum.tracks.filter((tr) => targetSet.has(tr.path) || targetSet.has(tr.key))
+      : inspectedAlbum.tracks;
+    console.log("[ALBUM_MOVE] targets", targets.map((t) => ({ path: t.path, album: t.album })));
+    if (!targets.length) return;
+
     let updatedRaw: RawTrack[] | null = null;
-    for (const tr of inspectedAlbum.tracks) {
+    for (const tr of targets) {
       updatedRaw = await setTrackAlbum(tr.path, album, lock);
     }
+    console.log("[ALBUM_MOVE] updatedRaw count", updatedRaw?.length);
     if (updatedRaw) {
+      const targetSetCheck = new Set(targets.map((t) => t.path));
+      const sample = updatedRaw
+        .filter((r) => targetSetCheck.has(r.path))
+        .map((r) => ({ path: r.path, album: r.album }));
+      console.log("[ALBUM_MOVE] updatedRaw targets after setTrackAlbum", sample);
       setLib(toTracks(updatedRaw));
     }
-    const nextName = album?.trim() || inspectedAlbum.tracks[0]?.folder || "Loose tracks";
-    setInspected((curTarget) =>
-      curTarget?.source === "library"
-        ? { ...curTarget, albumName: nextName }
-        : curTarget
-    );
+
+    const remaining = inspectedAlbum.tracks.filter((tr) => !targets.some((t) => t.key === tr.key));
+    console.log("[ALBUM_MOVE] remaining in inspectedAlbum", remaining.length);
+    if (remaining.length === 0 && album?.trim()) {
+      const nextName = album.trim();
+      console.log("[ALBUM_MOVE] switching inspected.albumName ->", nextName);
+      setInspected((curTarget) =>
+        curTarget?.source === "library"
+          ? { ...curTarget, albumName: nextName }
+          : curTarget
+      );
+    }
+
     setNote(
       album
         ? lock
-          ? `Assigned & locked to "${album}".`
-          : `Assigned to "${album}".`
-        : "Cleared manual album."
+          ? `Assigned & locked ${targets.length} track(s) to "${album}".`
+          : `Assigned ${targets.length} track(s) to "${album}".`
+        : `Cleared manual album for ${targets.length} track(s).`
     );
   };
 
@@ -1596,7 +1608,8 @@ export default function App() {
         onPlayTrackNext={(tr) => handleInspectTrackQueue(tr, "next")}
         onAddTrackQueue={(tr) => handleInspectTrackQueue(tr, "end")}
         onRemove={inspected?.source === "queue" ? handleInspectRemove : undefined}
-        existingAlbums={existingAlbums}
+        albums={albums}
+        arts={arts}
         onSaveAlbum={handleInspectSaveAlbum}
       />
     </div>
