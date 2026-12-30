@@ -1,7 +1,6 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import type { ThreeEvent } from "@react-three/fiber";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
 import * as THREE from "three";
 import { Button } from "../components/Button";
 import type { AlbumGroup } from "../library/types";
@@ -880,7 +879,6 @@ function drawBackCanvas(
   g.font = `600 15px ${FONT_STACK}`;
   g.textAlign = "left";
   g.textBaseline = "middle";
-  g.fillText(editor ? "CLICK TRACK TO SELECT · PICK ALBUM ON WHEEL" : "VIVARIUM / LINER CARD", 42, 999);
   if (maxScroll > 0) {
     g.textAlign = "right";
     g.fillText(`SCROLL · ${listTracks.length} TRACKS`, TEX - 42, 999);

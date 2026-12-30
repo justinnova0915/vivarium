@@ -1,8 +1,8 @@
 [package]
 name = "vivarium"
-version = "0.5.0"
-description = "A Tauri App"
-authors = ["you"]
+version = "0.6.0"
+description = "Interesting Music Player"
+authors = ["Justin Li"]
 edition = "2024"
 
 [lib]

@@ -254,7 +254,6 @@ function World({ state, artUrl, visible, skip, onDone }: Props) {
         g.fillStyle = "rgba(23,23,22,0.55)";
         g.font = "600 22px ui-monospace, SFMono-Regular, Menlo, monospace";
         g.textBaseline = "top";
-        g.fillText("VP-01 // PLATEN 300MM", 168, 66);
         g.fillText("FORCE 1.2T", 1740, 66);
         g.textBaseline = "bottom";
         g.fillText("FLAC · 48KHZ · 24BIT", 168, 1982);
