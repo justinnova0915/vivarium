@@ -424,6 +424,15 @@ function shortestToFront(angle: number) {
   return angle + delta;
 }
 
+function shortestToAngle(current: number, targetModPi: number) {
+  const mod = ((current % TWO_PI) + TWO_PI) % TWO_PI;
+  const target = ((targetModPi % TWO_PI) + TWO_PI) % TWO_PI;
+  let diff = target - mod;
+  if (diff > Math.PI) diff -= TWO_PI;
+  if (diff < -Math.PI) diff += TWO_PI;
+  return current + diff;
+}
+
 function cameraMetrics(w: number, h: number, fovDeg: number) {
   const targetFrac = Math.min(0.54, (w * 0.42) / Math.max(1, h));
   const desiredWorldH = J / Math.max(0.28, targetFrac);
@@ -871,7 +880,7 @@ function drawBackCanvas(
   g.font = `600 15px ${FONT_STACK}`;
   g.textAlign = "left";
   g.textBaseline = "middle";
-  g.fillText(editor ? "CLICK TO CHECK · DRAG ONTO SLEEVE TO MOVE" : "VIVARIUM / LINER CARD", 42, 999);
+  g.fillText(editor ? "CLICK TRACK TO SELECT · PICK ALBUM ON WHEEL" : "VIVARIUM / LINER CARD", 42, 999);
   if (maxScroll > 0) {
     g.textAlign = "right";
     g.fillText(`SCROLL · ${listTracks.length} TRACKS`, TEX - 42, 999);
@@ -1004,11 +1013,8 @@ function InspectScene(p: {
   wheelSlots: WindowSlot[];
   focusIdx: number;
   wheelGoalRef: React.MutableRefObject<number>;
-  hoverAlbumRef: React.MutableRefObject<string | null>;
   onToggleTrack: (key: string) => void;
   onSelectFocus: (idx: number) => void;
-  onHoverSlotChange: (idx: number | null) => void;
-  onStartDragTracks: (key: string, clientX: number, clientY: number) => void;
 }) {
   const {
     item,
@@ -1028,7 +1034,6 @@ function InspectScene(p: {
     wheelSlots,
     focusIdx,
     wheelGoalRef,
-    hoverAlbumRef,
   } = p;
   const { camera, size, scene, gl, invalidate } = useThree();
   const rootRef = useRef<THREE.Group>(null);
@@ -1074,6 +1079,8 @@ function InspectScene(p: {
     lastEditing: editingAlbum,
     fromProgress: 0,
     startRotY: 0,
+    targetRotY: Math.PI,
+    exitRotY: Math.PI,
     wheelPos: 0,
   });
 
@@ -1288,9 +1295,15 @@ function InspectScene(p: {
       ea.lastEditing = editingAlbum;
       ea.fromProgress = ea.progress;
       ea.startMs = performance.now();
+      const curRot = animRef.current.rotY;
       if (editingAlbum) {
-        ea.startRotY = animRef.current.isBack ? Math.PI : 0;
+        ea.startRotY = curRot;
+        ea.targetRotY = shortestToAngle(curRot, Math.PI);
         ea.wheelPos = wheelGoalRef.current;
+      } else {
+        const snapped = Math.round(curRot / Math.PI) * Math.PI;
+        ea.exitRotY = snapped;
+        animRef.current.targetRotY = snapped;
       }
     }
   }, [editingAlbum, wheelGoalRef]);
@@ -1386,6 +1399,9 @@ function InspectScene(p: {
     editorAnimRef.current.progress = 0;
     editorAnimRef.current.fromProgress = 0;
     editorAnimRef.current.startMs = 0;
+    editorAnimRef.current.startRotY = 0;
+    editorAnimRef.current.targetRotY = Math.PI;
+    editorAnimRef.current.exitRotY = 0;
     editorAnimRef.current.lastEditing = false;
 
     applyCameraRig(
@@ -2068,14 +2084,19 @@ function InspectScene(p: {
 
       const editorCardX = -size.width * 0.24 * worldPerPx;
       const editorCardScale = Math.min(1.0, (size.height * 0.52) / J);
-      const editorRotY = ea.startRotY + (Math.PI - ea.startRotY) * ep;
 
       a.posX = inspectPosX + (editorCardX - inspectPosX) * ep;
       a.posY = REST_Y + (0 - REST_Y) * ep;
       a.posZ = 0;
       a.scale = 1 + (editorCardScale - 1) * ep;
       a.rotX = inspectRotX * (1 - ep);
-      a.rotY = inspectRotY * (1 - ep) + editorRotY * ep;
+      if (editingAlbum) {
+        a.rotY = ea.startRotY + (ea.targetRotY - ea.startRotY) * ep;
+      } else if (ep > 0.001) {
+        a.rotY = ea.targetRotY + (ea.exitRotY - ea.targetRotY) * (1 - ep);
+      } else {
+        a.rotY = inspectRotY;
+      }
       a.slide = inspectSlide;
       a.discY = 0;
 
@@ -2203,7 +2224,7 @@ function InspectScene(p: {
     pRef.current.onCursorChange(hit ? "pointer" : "grab");
   };
 
-  const handleEditorPointerDown = (e: ThreeEvent<PointerEvent>) => {
+  const handleEditorClick = (e: ThreeEvent<MouseEvent>) => {
     if (!editingAlbum || e.button !== 0 || !e.uv) return;
     const py = (1 - e.uv.y) * TEX;
     if (py < LIST_TOP || py > LIST_BOTTOM) return;
@@ -2211,7 +2232,7 @@ function InspectScene(p: {
     const tr = editorTracks[idx];
     if (!tr) return;
     e.stopPropagation();
-    pRef.current.onStartDragTracks(tr.key, e.clientX, e.clientY);
+    pRef.current.onToggleTrack(tr.key);
   };
 
   const edgeColor = "#bcbab4";
@@ -2370,11 +2391,9 @@ function InspectScene(p: {
               setHoverBack(null);
               if (animRef.current.dragging === "none") pRef.current.onCursorChange("default");
             }}
+            onClick={handleEditorClick}
             onPointerDown={(e) => {
-              if (editingAlbum) {
-                handleEditorPointerDown(e);
-                return;
-              }
+              if (editingAlbum) return;
               const hit = e.uv
                 ? hitBackCanvas(
                     e.uv.x * TEX,
@@ -2424,17 +2443,10 @@ function InspectScene(p: {
               grooveTex={grooveTex}
               sheenTex={sheenTex}
               onFocus={(idx) => {
-                const s = wheelSlots.find((w) => w.index === idx)?.slot;
-                if (s) hoverAlbumRef.current = s.album;
                 pRef.current.onSelectFocus(idx);
                 wheelGoalRef.current = idx;
               }}
-              onHover={(idx) => {
-                const s = idx === null ? null : wheelSlots.find((w) => w.index === idx)?.slot;
-                hoverAlbumRef.current = s ? s.album : null;
-                setHoveredSlot(idx);
-                pRef.current.onHoverSlotChange(idx);
-              }}
+              onHover={setHoveredSlot}
             />
           </group>
         ))}
@@ -2467,12 +2479,9 @@ export default function Inspect(p: Props) {
   const [focusIdx, setFocusIdx] = useState(0);
   const [lock, setLock] = useState(true);
   const [editorScrollTick, setEditorScrollTick] = useState(0);
-  const [drag, setDrag] = useState<{ keys: string[]; x: number; y: number } | null>(null);
 
   const editorScrollRef = useRef(0);
   const wheelGoalRef = useRef(0);
-  const hoverSlotRef = useRef<number | null>(null);
-  const hoverAlbumRef = useRef<string | null>(null);
   const busyRef = useRef(false);
 
   const pRef = useRef(p);
@@ -2518,8 +2527,6 @@ export default function Inspect(p: Props) {
         setQuery("");
         setFocusIdx(0);
         wheelGoalRef.current = 0;
-        hoverSlotRef.current = null;
-        hoverAlbumRef.current = null;
         editorScrollRef.current = 0;
         closingRef.current = false;
         keepSourceHiddenRef.current = false;
@@ -2557,7 +2564,6 @@ export default function Inspect(p: Props) {
       const id = a.name.trim();
       if (!id) continue;
 
-      // Exclude only the exact source album.
       if (id === activeItem.title.trim()) continue;
 
       if (!map.has(id)) {
@@ -2591,7 +2597,6 @@ export default function Inspect(p: Props) {
       })
       .sort((a, b) => a.album.localeCompare(b.album));
 
-    // Preserve the New album option.
     if (
       q &&
       ![...map.keys()].some((name) => norm(name) === q) &&
@@ -2617,15 +2622,6 @@ export default function Inspect(p: Props) {
   );
   const clampedFocus = Math.max(0, Math.min(Math.max(0, slots.length - 1), focusIdx));
   const currentSlot = slots[clampedFocus];
-
-  const slotsRef = useRef(slots);
-  slotsRef.current = slots;
-  const currentSlotRef = useRef(currentSlot);
-  currentSlotRef.current = currentSlot;
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
-  const pickedRef = useRef(picked);
-  pickedRef.current = picked;
 
   const wheelSlots = useMemo<WindowSlot[]>(() => {
     if (!slots.length) return [];
@@ -2678,49 +2674,6 @@ export default function Inspect(p: Props) {
       }
     },
     [activeItem.title, lock]
-  );
-
-  const startDragTracks = useCallback(
-    (key: string, x0: number, y0: number) => {
-      const sel = selectedRef.current;
-      const pk = pickedRef.current;
-      const keys = sel.has(key) && pk.length ? pk : [key];
-      let active = false;
-
-      const onMove = (ev: PointerEvent) => {
-        if (!active && Math.hypot(ev.clientX - x0, ev.clientY - y0) > 8) active = true;
-        if (!active) return;
-        setDrag({ keys, x: ev.clientX, y: ev.clientY });
-      };
-
-      const onUp = (ev: PointerEvent) => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        setDrag(null);
-        if (ev.type === "pointercancel") return;
-        if (!active) {
-          toggleTrack(key);
-          return;
-        }
-        lastDragEndRef.current = performance.now();
-        const latestSlots = slotsRef.current;
-        const hovered = hoverSlotRef.current;
-        const hoveredAlbum =
-          hovered !== null && hovered >= 0 && hovered < latestSlots.length
-            ? latestSlots[hovered].album
-            : hoverAlbumRef.current;
-        const targetAlbum = hoveredAlbum ?? currentSlotRef.current?.album ?? null;
-        if (!targetAlbum) return;
-        if (norm(targetAlbum) === norm(activeItem.title)) return;
-        void moveTracks(targetAlbum, keys);
-      };
-
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [activeItem.title, moveTracks, toggleTrack]
   );
 
   const handleEnterComplete = useCallback(() => {
@@ -2876,7 +2829,7 @@ export default function Inspect(p: Props) {
           gl={{ alpha: true, antialias: true, powerPreference: "high-performance" }}
           camera={{ fov: INSPECT_FOV, position: [0, 0, 820], near: 10, far: 4000 }}
           onPointerMissed={() => {
-            if (!isLive || phase === "exit" || drag) return;
+            if (!isLive || phase === "exit") return;
             if (performance.now() - lastDragEndRef.current < 180) return;
             if (editingAlbum) setEditingAlbum(false);
             else triggerClose();
@@ -2915,13 +2868,8 @@ export default function Inspect(p: Props) {
             wheelSlots={wheelSlots}
             focusIdx={clampedFocus}
             wheelGoalRef={wheelGoalRef}
-            hoverAlbumRef={hoverAlbumRef}
             onToggleTrack={toggleTrack}
             onSelectFocus={setWheelGoal}
-            onHoverSlotChange={(idx) => {
-              hoverSlotRef.current = idx;
-            }}
-            onStartDragTracks={startDragTracks}
           />
         </Canvas>
       </div>
@@ -2984,17 +2932,6 @@ export default function Inspect(p: Props) {
               </Button>
             </div>
           </div>
-
-          {drag && (
-            <div className="ae-ghost" style={{ left: drag.x, top: drag.y } as CSSProperties}>
-              <i />
-              <span>
-                {drag.keys.length === 1
-                  ? displayItem.tracks.find((t) => t.key === drag.keys[0])?.title
-                  : `${drag.keys.length} songs`}
-              </span>
-            </div>
-          )}
         </div>
       ) : (
         <div ref={dockRef} className="insp-dock">
@@ -3013,13 +2950,12 @@ export default function Inspect(p: Props) {
                 <button
                   className="insp-btn"
                   onClick={() => {
+                    busyRef.current = false;
                     setSelected(new Set());
                     setMoved(new Set());
                     setQuery("");
                     setFocusIdx(0);
                     wheelGoalRef.current = 0;
-                    hoverSlotRef.current = null;
-                    hoverAlbumRef.current = null;
                     editorScrollRef.current = 0;
                     setEditingAlbum(true);
                   }}
