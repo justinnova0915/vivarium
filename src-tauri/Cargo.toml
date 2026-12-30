@@ -30,6 +30,9 @@ rustfft = "6.4.1"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 discord-rich-presence = "1.2.0"
 tokio = { version = "1.55.1", features = ["time"] }
+bzip2 = "0.6.1"
+tar = "0.4.47"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [profile.release]
 codegen-units = 1

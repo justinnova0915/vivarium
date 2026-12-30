@@ -1,4 +1,5 @@
 mod core;
+mod discography;
 mod library;
 mod lyrics;
 mod press;
@@ -51,6 +52,38 @@ fn folder_prefix(dir: &std::path::Path) -> String {
     }
 }
 
+fn copy_resolved(from: &core::TrackInfo, to: &mut core::TrackInfo) {
+    to.album = from.album.clone();
+    to.disc = from.disc;
+    to.track = from.track;
+    to.release_group = from.release_group.clone();
+    to.discography_checked = from.discography_checked;
+    to.resolver_version = from.resolver_version;
+}
+
+/// Writes only the resolver's fields, so a concurrent rescan isn't reverted.
+fn save_resolved(file: &std::path::Path, tracks: &[core::TrackInfo]) -> Result<library::LibraryStore, String> {
+    let file = file.to_path_buf();
+    let mut store = library::load(&file);
+    for t in tracks.iter().filter(|t| t.resolver_version == discography::RESOLVER_VERSION) {
+        let key = library::norm_key(std::path::Path::new(&t.path));
+        if let Some(stored) = store.tracks.get_mut(&key) {
+            copy_resolved(t, stored);
+        }
+    }
+    library::save(&file, &store)?;
+    Ok(store)
+}
+
+/// Clears the "already running" flag on every exit, including errors.
+struct ResolveGuard;
+
+impl Drop for ResolveGuard {
+    fn drop(&mut self) {
+        RESOLVING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Drops any tracked files that no longer exist on disk.
 fn prune_missing(store: &mut library::LibraryStore) -> bool {
     let before = store.tracks.len();
@@ -82,22 +115,35 @@ async fn add_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -
     let cache = cache_dir(&app)?;
     let root = PathBuf::from(&path);
 
-    let mut store = library::load(&file);
-    library::merge_folder(&mut store, &root);
-
-    let scanned = tauri::async_runtime::spawn_blocking(move || core::scan(&root, &cache))
+    let scan_root = root.clone();
+    let scanned = tauri::async_runtime::spawn_blocking(move || core::scan(&scan_root, &cache))
         .await
         .map_err(|e| e.to_string())?;
 
+    // Load after scanning, so progress saved during the scan isn't overwritten.
+    let mut store = library::load(&file);
+    library::merge_folder(&mut store, &root);
+
     // Remove stale entries that used to live under this folder before inserting the fresh scan.
     let prefix = folder_prefix(std::path::Path::new(&path));
+    let previous = store.tracks.clone();
     store.tracks.retain(|_, t| {
         let tk = library::norm_key(std::path::Path::new(&t.path));
         !tk.starts_with(&prefix)
     });
 
-    for t in scanned {
+    for mut t in scanned {
         let key = library::norm_key(std::path::Path::new(&t.path));
+        // Unchanged file: keep what the resolver found.
+        if let Some(old) = previous.get(&key) {
+            if old.resolver_version == discography::RESOLVER_VERSION
+                && old.title == t.title
+                && old.artist == t.artist
+                && old.tag_album == t.tag_album
+            {
+                copy_resolved(old, &mut t);
+            }
+        }
         store.tracks.insert(key, t);
     }
 
@@ -257,41 +303,20 @@ async fn resolve_discography(app: AppHandle) -> Result<Vec<core::TrackInfo>, Str
         return Ok(library::sorted_tracks(&library::load(&file)));
     }
 
-    let file = library_file(&app)?;
-    let mut tracks: Vec<core::TrackInfo> = {
-        let store = library::load(&file);
-        store.tracks.values().cloned().collect()
-    };
+    let _guard = ResolveGuard;
 
-    let checkpoint_file = file.clone();
-    core::resolve_library_discography(&mut tracks, |updated| {
-        let mut store = library::load(&checkpoint_file);
-        for t in updated {
-            let key = library::norm_key(std::path::Path::new(&t.path));
-            if store.tracks.contains_key(&key) {
-                store.tracks.insert(key, t.clone());
-            }
+    let file = library_file(&app)?;
+    let mut tracks: Vec<core::TrackInfo> = library::load(&file).tracks.values().cloned().collect();
+
+    discography::resolve_library(&mut tracks, |updated| {
+        if let Err(e) = save_resolved(&file, updated) {
+            println!("[discog] could not save: {e}");
         }
-        let _ = library::save(&checkpoint_file, &store);
     })
     .await;
 
-    let sorted = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<core::TrackInfo>, String> {
-        let mut store = library::load(&file);
-        for t in tracks {
-            let key = library::norm_key(std::path::Path::new(&t.path));
-            if store.tracks.contains_key(&key) {
-                store.tracks.insert(key, t);
-            }
-        }
-        library::save(&file, &store)?;
-        Ok(library::sorted_tracks(&store))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    RESOLVING.store(false, std::sync::atomic::Ordering::SeqCst);
-    Ok(sorted)
+    let store = save_resolved(&file, &tracks)?;
+    Ok(library::sorted_tracks(&store))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
