@@ -2558,6 +2558,8 @@ export default function Inspect(p: Props) {
   const activeItem = displayItem ?? EMPTY_ITEM;
 
   const slots = useMemo<Slot[]>(() => {
+    if (phase === "closed") return [];
+
     const map = new Map<string, Slot>();
 
     for (const a of albums ?? []) {
@@ -2610,7 +2612,7 @@ export default function Inspect(p: Props) {
     }
 
     return list;
-  }, [albums, arts, activeItem.title, query]);
+  }, [albums, arts, activeItem.title, query, phase]);
 
   const editorTracks = useMemo(
     () => activeItem.tracks.filter((t) => !moved.has(t.key)),
