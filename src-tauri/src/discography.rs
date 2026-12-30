@@ -1,6 +1,6 @@
 use crate::core::TrackInfo;
 use bzip2::read::BzDecoder;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
@@ -9,9 +9,9 @@ use std::path::Path;
 use std::time::Instant;
 use tar::Archive;
 
-pub const RESOLVER_VERSION: u32 = 7;
+pub const RESOLVER_VERSION: u32 = 13;
 const DEFAULT_DB_PATH: &str = "musicbrainz_vivarium.db";
-const DURATION_HARD_TOLERANCE_MS: u64 = 8_000;
+const DURATION_HARD_TOLERANCE_MS: u64 = 15_000;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMatch {
@@ -44,8 +44,24 @@ fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn expand_roman_numerals(s: &str) -> String {
+    s.replace('Ⅰ', "I")
+        .replace('Ⅱ', "II")
+        .replace('Ⅲ', "III")
+        .replace('Ⅳ', "IV")
+        .replace('Ⅴ', "V")
+        .replace('Ⅵ', "VI")
+        .replace('Ⅶ', "VII")
+        .replace('Ⅷ', "VIII")
+        .replace('Ⅸ', "IX")
+        .replace('Ⅹ', "X")
+        .replace('Ⅺ', "XI")
+        .replace('Ⅻ', "XII")
+}
+
 fn normalize_alnum_lower(s: &str) -> String {
-    s.chars()
+    expand_roman_numerals(s)
+        .chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
@@ -60,7 +76,9 @@ fn word_tokens(s: &str) -> Vec<String> {
 }
 
 fn strip_featuring_and_brackets(title: &str) -> String {
-    let normalized = normalize_brackets(title);
+    let normalized = title
+        .replace(['（', '【', '［', '＜'], "(")
+        .replace(['）', '】', '］', '＞'], ")");
     let mut out = String::with_capacity(normalized.len());
     let mut chars = normalized.char_indices().peekable();
 
@@ -175,16 +193,10 @@ fn detect_version_kinds(title: &str) -> HashSet<VersionKind> {
     {
         kinds.insert(VersionKind::Acoustic);
     }
-    if tokens
-        .iter()
-        .any(|t| matches!(t.as_str(), "live" | "concert"))
-    {
+    if tokens.iter().any(|t| matches!(t.as_str(), "live" | "concert")) {
         kinds.insert(VersionKind::Live);
     }
-    if tokens
-        .iter()
-        .any(|t| matches!(t.as_str(), "demo" | "rough"))
-    {
+    if tokens.iter().any(|t| matches!(t.as_str(), "demo" | "rough")) {
         kinds.insert(VersionKind::Demo);
     }
     if tokens.iter().any(|t| matches!(t.as_str(), "cover")) {
@@ -216,7 +228,7 @@ fn version_compatible(local_title: &str, remote_title: &str) -> bool {
     }
     let ly = extract_years(local_title);
     let ry = extract_years(remote_title);
-    if !ly.is_empty() && !ry.is_empty() && ly != ry {
+    if ly != ry {
         return false;
     }
     true
@@ -508,7 +520,8 @@ fn build_pruned_sqlite(dump_path: &str, db_path: &str, tracks: &[TrackInfo]) -> 
                             cols[3].parse::<i64>(),
                             cols[4].parse::<i64>(),
                         ) {
-                            if matched_credits.contains_key(&ac) || release_groups.contains_key(&rg_id)
+                            if matched_credits.contains_key(&ac)
+                                || release_groups.contains_key(&rg_id)
                             {
                                 releases.insert(
                                     id,
@@ -743,39 +756,71 @@ fn build_pruned_sqlite(dump_path: &str, db_path: &str, tracks: &[TrackInfo]) -> 
     Ok(())
 }
 
-fn lookup_best_release_sqlite(
+struct Candidate {
+    tier: u8,
+    foreign_artists: usize,
+    credit_size: usize,
+    exact_edition: bool,
+    is_official: bool,
+    disc_num: u32,
+    track_num: u32,
+    release_date: String,
+    diff_ms: u64,
+    collection_name: String,
+    rg_gid: String,
+}
+
+fn collect_candidates_sqlite(
     conn: &Connection,
     local_artist: &str,
     local_title: &str,
     local_duration_ms: u64,
-) -> Option<ResolvedMatch> {
+) -> Vec<Candidate> {
     let artist_parts = split_artists_preserving_groups(local_artist);
-    let mut artist_ids: HashSet<i64> = HashSet::new();
-    let mut stmt_art = conn
-        .prepare_cached("SELECT artist_id FROM artist_lookup WHERE norm_name = ?1")
-        .ok()?;
+    let mut primary_ids: HashSet<i64> = HashSet::new();
+    let mut all_ids: HashSet<i64> = HashSet::new();
+    let Ok(mut stmt_art) =
+        conn.prepare_cached("SELECT artist_id FROM artist_lookup WHERE norm_name = ?1")
+    else {
+        return Vec::new();
+    };
 
-    for part in &artist_parts {
-        let norm = normalize_alnum_lower(part);
-        if let Ok(rows) = stmt_art.query_map(params![norm], |r| r.get::<_, i64>(0)) {
-            for id in rows.flatten() {
-                artist_ids.insert(id);
+    for (idx, part) in artist_parts.iter().enumerate() {
+        let full_norm = normalize_alnum_lower(&expand_roman_numerals(part));
+        let stripped_norm =
+            normalize_alnum_lower(&expand_roman_numerals(&strip_featuring_and_brackets(part)));
+        for norm in [full_norm, stripped_norm] {
+            if norm.is_empty() {
+                continue;
+            }
+            if let Ok(rows) = stmt_art.query_map(params![norm], |r| r.get::<_, i64>(0)) {
+                for id in rows.flatten() {
+                    all_ids.insert(id);
+                    if idx == 0 {
+                        primary_ids.insert(id);
+                    }
+                }
             }
         }
     }
-    if artist_ids.is_empty() {
-        println!(
-            "[discog:lookup:miss_artist] artist='{local_artist}' parts={artist_parts:?} title='{local_title}'"
-        );
-        return None;
+    if all_ids.is_empty() {
+        return Vec::new();
     }
+    let secondary_ids: HashSet<i64> = all_ids.difference(&primary_ids).copied().collect();
+    let local_has_feat = {
+        let lt = local_title.to_lowercase();
+        lt.contains("feat.")
+            || lt.contains("ft.")
+            || lt.contains("feat ")
+            || lt.contains("カバー")
+            || lt.contains("cover")
+    };
 
-    let norm_title = normalize_alnum_lower(&strip_featuring_and_brackets(local_title));
+    let norm_title = normalize_alnum_lower(&expand_roman_numerals(
+        &strip_featuring_and_brackets(local_title),
+    ));
     if norm_title.is_empty() {
-        println!(
-            "[discog:lookup:empty_title] artist='{local_artist}' title='{local_title}'"
-        );
-        return None;
+        return Vec::new();
     }
     let prefix_pat = if norm_title.chars().count() >= 4 {
         format!("{norm_title}%")
@@ -783,151 +828,155 @@ fn lookup_best_release_sqlite(
         norm_title
     };
 
-    struct Candidate {
-        tier: u8,
-        exact_edition: bool,
-        is_official: bool,
-        disc_num: u32,
-        track_num: u32,
-        release_date: String,
-        diff_ms: u64,
-        collection_name: String,
-        rg_gid: String,
-    }
+    let Ok(mut stmt_scoped) = conn.prepare_cached(
+        "SELECT DISTINCT
+            te.raw_title,
+            te.disc_num,
+            te.track_num,
+            te.disc_track_count,
+            te.length_ms,
+            r.name,
+            r.status,
+            r.release_date,
+            rg.gid,
+            rg.name,
+            rg.tier,
+            te.artist_credit
+         FROM credit_artist ca
+         JOIN track_entry te ON te.artist_credit = ca.credit_id
+         JOIN release r ON r.id = te.release_id
+         JOIN release_group rg ON rg.id = r.rg_id
+         WHERE ca.artist_id = ?1 AND te.norm_title LIKE ?2",
+    ) else {
+        return Vec::new();
+    };
 
-    let mut stmt_scoped = conn
-        .prepare_cached(
-            "SELECT DISTINCT
-                te.raw_title,
-                te.disc_num,
-                te.track_num,
-                te.disc_track_count,
-                te.length_ms,
-                r.name,
-                r.status,
-                r.release_date,
-                rg.gid,
-                rg.name,
-                rg.tier,
-                ca.total_artists
-             FROM credit_artist ca
-             JOIN track_entry te ON te.artist_credit = ca.credit_id
-             JOIN release r ON r.id = te.release_id
-             JOIN release_group rg ON rg.id = r.rg_id
-             WHERE ca.artist_id = ?1 AND te.norm_title LIKE ?2",
-        )
-        .ok()?;
+    let Ok(mut stmt_cred) =
+        conn.prepare_cached("SELECT DISTINCT artist_id FROM credit_artist WHERE credit_id = ?1")
+    else {
+        return Vec::new();
+    };
 
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut raw_rows = 0usize;
-    let mut rejected_title_or_ver = 0usize;
-    let mut rejected_duration = 0usize;
 
-    for aid in &artist_ids {
-        let Ok(s_rows) = stmt_scoped.query_map(params![aid, prefix_pat], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, u32>(2)?,
-                row.get::<_, u32>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<i32>>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, String>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, u8>(10)?,
-                row.get::<_, i64>(11)?,
-            ))
-        }) else {
-            continue;
-        };
-
-        for item in s_rows.flatten() {
-            raw_rows += 1;
-            let (
-                raw_title,
-                disc_num,
-                track_num,
-                disc_track_count,
-                length_ms,
-                rel_name,
-                status,
-                release_date,
-                rg_gid,
-                rg_name,
-                mut tier,
-                total_artists,
-            ) = item;
-
-            if !title_matches(local_title, &raw_title) || !version_compatible(local_title, &raw_title)
-            {
-                rejected_title_or_ver += 1;
+    let mut scan_ids = |ids: &HashSet<i64>, candidates: &mut Vec<Candidate>| {
+        for &aid in ids {
+            let Ok(s_rows) = stmt_scoped.query_map(params![aid, prefix_pat], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i32>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, u8>(10)?,
+                    row.get::<_, i64>(11)?,
+                ))
+            }) else {
                 continue;
-            }
-
-            let diff_ms = match length_ms {
-                Some(rm) if local_duration_ms > 0 && rm > 0 => {
-                    let diff = local_duration_ms.abs_diff(rm as u64);
-                    if diff > DURATION_HARD_TOLERANCE_MS {
-                        rejected_duration += 1;
-                        continue;
-                    }
-                    diff
-                }
-                _ => DURATION_HARD_TOLERANCE_MS / 2,
             };
 
-            if total_artists >= 4 || (disc_num > 1 && disc_track_count > 0) {
-                tier = 3;
+            for item in s_rows.flatten() {
+                let (
+                    raw_title,
+                    disc_num,
+                    track_num,
+                    disc_track_count,
+                    length_ms,
+                    rel_name,
+                    status,
+                    release_date,
+                    rg_gid,
+                    rg_name,
+                    mut tier,
+                    credit_id,
+                ) = item;
+
+                let exp_local = expand_roman_numerals(local_title);
+                let exp_raw = expand_roman_numerals(&raw_title);
+                if !title_matches(&exp_local, &exp_raw) || !version_compatible(&exp_local, &exp_raw)
+                {
+                    continue;
+                }
+
+                let diff_ms = match length_ms {
+                    Some(rm) if local_duration_ms > 0 && rm > 0 => {
+                        let diff = local_duration_ms.abs_diff(rm as u64);
+                        if diff > DURATION_HARD_TOLERANCE_MS {
+                            continue;
+                        }
+                        diff
+                    }
+                    _ => DURATION_HARD_TOLERANCE_MS / 2,
+                };
+
+                if disc_num > 1 && disc_track_count > 0 {
+                    tier = 3;
+                }
+
+                let mut foreign_artists = 0usize;
+                let mut credit_size = 0usize;
+                let mut secondary_overlap = 0usize;
+                let mut has_unmatched_secondary = false;
+
+                if let Ok(c_rows) = stmt_cred.query_map(params![credit_id], |r| r.get::<_, i64>(0))
+                {
+                    for cid_aid in c_rows.flatten() {
+                        credit_size += 1;
+                        if secondary_ids.contains(&cid_aid) {
+                            secondary_overlap += 1;
+                        }
+                        if !all_ids.contains(&cid_aid) {
+                            has_unmatched_secondary = true;
+                            if primary_ids.is_empty() {
+                                foreign_artists += 1;
+                            }
+                        }
+                    }
+                }
+
+                if local_has_feat
+                    && !secondary_ids.is_empty()
+                    && secondary_overlap == 0
+                    && has_unmatched_secondary
+                {
+                    continue;
+                }
+
+                let exact_edition =
+                    normalize_alnum_lower(&exp_local) == normalize_alnum_lower(&exp_raw);
+                let is_official = status == Some(1);
+                let collection_name = if rg_name.is_empty() { rel_name } else { rg_name };
+
+                candidates.push(Candidate {
+                    tier,
+                    foreign_artists,
+                    credit_size,
+                    exact_edition,
+                    is_official,
+                    disc_num,
+                    track_num,
+                    release_date,
+                    diff_ms,
+                    collection_name,
+                    rg_gid,
+                });
             }
-
-            let exact_edition =
-                normalize_alnum_lower(local_title) == normalize_alnum_lower(&raw_title);
-            let is_official = status == Some(1);
-            let collection_name = if rg_name.is_empty() { rel_name } else { rg_name };
-
-            candidates.push(Candidate {
-                tier,
-                exact_edition,
-                is_official,
-                disc_num,
-                track_num,
-                release_date,
-                diff_ms,
-                collection_name,
-                rg_gid,
-            });
         }
-    }
+    };
 
+    if !primary_ids.is_empty() {
+        scan_ids(&primary_ids, &mut candidates);
+    }
     if candidates.is_empty() {
-        println!(
-            "[discog:lookup:no_cand] artist='{local_artist}' ids={} title='{local_title}' prefix='{prefix_pat}' raw_rows={raw_rows} rej_title_ver={rejected_title_or_ver} rej_dur={rejected_duration}",
-            artist_ids.len()
-        );
-        return None;
+        scan_ids(&secondary_ids, &mut candidates);
     }
 
-    candidates.sort_by(|a, b| {
-        a.tier
-            .cmp(&b.tier)
-            .then_with(|| b.is_official.cmp(&a.is_official))
-            .then_with(|| b.exact_edition.cmp(&a.exact_edition))
-            .then_with(|| a.disc_num.cmp(&b.disc_num))
-            .then_with(|| a.release_date.cmp(&b.release_date))
-            .then_with(|| a.diff_ms.cmp(&b.diff_ms))
-    });
-
-    let winner = candidates.into_iter().next()?;
-    Some(ResolvedMatch {
-        collection_name: winner.collection_name,
-        release_group_mbid: winner.rg_gid,
-        track_number: Some(winner.track_num),
-        disc_number: Some(winner.disc_num),
-        tier: winner.tier,
-        exact_edition: winner.exact_edition,
-    })
+    candidates
 }
 
 pub async fn resolve_library<F>(tracks: &mut [TrackInfo], mut on_progress: F)
@@ -952,9 +1001,13 @@ where
         }
     }
 
-    let conn = Connection::open(&db_path).unwrap_or_else(|e| {
-        panic!("Could not open {db_path} ({e}). Set MB_DUMP_PATH=/path/to/mbdump.tar.bz2 on first run.")
-    });
+    if !Path::new(&db_path).exists() {
+        return;
+    }
+    let Ok(conn) = Connection::open(&db_path) else {
+        return;
+    };
+
 
     println!(
         "[discog] started (v{RESOLVER_VERSION}, local MB SQLite) | total_tracks={} filter={:?} dry_run={}",
@@ -963,64 +1016,87 @@ where
         dry_run
     );
 
-    let mut processed = 0usize;
-    let mut matched = 0usize;
-    let mut missed = 0usize;
-    let mut skipped_version = 0usize;
-    let mut skipped_filter = 0usize;
+    // Phase 1: Collect candidates across the library and count how many tracks each release_group covers
+    let mut per_track_cands: Vec<(usize, Vec<Candidate>)> = Vec::with_capacity(tracks.len());
+    let mut rg_coverage: HashMap<String, usize> = HashMap::new();
 
     for i in 0..tracks.len() {
-        if tracks[i].discography_checked && tracks[i].resolver_version == RESOLVER_VERSION {
-            skipped_version += 1;
-            continue;
-        }
-        let artist = tracks[i].artist.as_deref().unwrap_or("").trim().to_string();
-        let title = tracks[i].title.as_deref().unwrap_or("").trim().to_string();
+        let artist = tracks[i].artist.as_deref().unwrap_or("").trim();
+        let title = tracks[i].title.as_deref().unwrap_or("").trim();
         if artist.is_empty() || title.is_empty() {
             continue;
         }
-        if let Some(ref filter) = artist_filter {
-            if !artist.to_lowercase().contains(filter) {
-                skipped_filter += 1;
-                continue;
-            }
-        }
-
         let duration_ms = if tracks[i].duration > 0.0 {
             (tracks[i].duration * 1000.0).round() as u64
         } else {
             0
         };
+        let cands = collect_candidates_sqlite(&conn, artist, title, duration_ms);
+        let distinct_rgs: HashSet<String> = cands.iter().map(|c| c.rg_gid.clone()).collect();
+        for gid in distinct_rgs {
+            *rg_coverage.entry(gid).or_insert(0) += 1;
+        }
+        per_track_cands.push((i, cands));
+    }
+
+    // Phase 2: Rank candidates with library coherence tie-breaking
+    let mut processed = 0usize;
+
+    for (i, mut cands) in per_track_cands {
+        if tracks[i].discography_checked && tracks[i].resolver_version == 13 {
+            continue;
+        }
+        let artist = tracks[i].artist.as_deref().unwrap_or("").trim().to_string();
+        let title = tracks[i].title.as_deref().unwrap_or("").trim().to_string();
+        if let Some(ref filter) = artist_filter {
+            if !artist.to_lowercase().contains(filter) {
+                continue;
+            }
+        }
+
+        let is_solo_local = split_artists_preserving_groups(&artist).len() == 1;
+        cands.sort_by(|a, b| {
+            let cov_a = rg_coverage.get(&a.rg_gid).copied().unwrap_or(0);
+            let cov_b = rg_coverage.get(&b.rg_gid).copied().unwrap_or(0);
+            let solo_a = is_solo_local && a.credit_size <= 2;
+            let solo_b = is_solo_local && b.credit_size <= 2;
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| b.is_official.cmp(&a.is_official))
+                .then_with(|| a.foreign_artists.cmp(&b.foreign_artists))
+                .then_with(|| b.exact_edition.cmp(&a.exact_edition))
+                .then_with(|| solo_b.cmp(&solo_a))
+                .then_with(|| cov_b.cmp(&cov_a))
+                .then_with(|| a.disc_num.cmp(&b.disc_num))
+                .then_with(|| a.release_date.cmp(&b.release_date))
+                .then_with(|| a.diff_ms.cmp(&b.diff_ms))
+        });
+
         let current_album = tracks[i].album.as_deref().unwrap_or("").trim().to_string();
 
-        if let Some(best) = lookup_best_release_sqlite(&conn, &artist, &title, duration_ms) {
-            matched += 1;
+        if let Some(winner) = cands.into_iter().next() {
             println!(
-                "[MATCH{}] {} - {} : '{}' -> '{}' (tier {}, disc {:?}, track {:?}, rg={}, exact={})",
+                "[MATCH{}] {} - {} : '{}' -> '{}' (tier {}, disc {}, track {}, rg={})",
                 if dry_run { " DRY" } else { "" },
                 artist,
                 title,
                 current_album,
-                best.collection_name,
-                best.tier,
-                best.disc_number,
-                best.track_number,
-                best.release_group_mbid,
-                best.exact_edition
+                winner.collection_name,
+                winner.tier,
+                winner.disc_num,
+                winner.track_num,
+                winner.rg_gid
             );
             if !dry_run {
-                tracks[i].album = Some(best.collection_name);
-                if best.exact_edition {
-                    tracks[i].track = best.track_number;
-                    tracks[i].disc = best.disc_number;
-                }
-                tracks[i].release_group = Some(best.release_group_mbid);
+                tracks[i].album = Some(winner.collection_name);
+                tracks[i].track = Some(winner.track_num);
+                tracks[i].disc = Some(winner.disc_num);
+                tracks[i].release_group = Some(winner.rg_gid);
                 tracks[i].discography_checked = true;
-                tracks[i].resolver_version = RESOLVER_VERSION;
+                tracks[i].resolver_version = 13;
                 processed += 1;
             }
         } else {
-            missed += 1;
             println!("[NO MATCH] {} - {}", artist, title);
         }
     }
@@ -1029,7 +1105,5 @@ where
         on_progress(tracks);
     }
 
-    println!(
-        "[discog] finished (updated={processed}, matched={matched}, missed={missed}, skipped_version={skipped_version}, skipped_filter={skipped_filter})"
-    );
+    println!("[discog] finished (updated={processed})");
 }
