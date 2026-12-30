@@ -8,9 +8,25 @@ use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PressEvent {
-    Meta { index: usize, total: usize, title: String, artist: String },
-    Progress { index: usize, pct: f32, speed: String, size: String, eta: String },
-    File { path: String, thumb: Option<String>, title: String, artist: String },
+    Meta {
+        index: usize,
+        total: usize,
+        title: String,
+        artist: String,
+    },
+    Progress {
+        index: usize,
+        pct: f32,
+        speed: String,
+        size: String,
+        eta: String,
+    },
+    File {
+        path: String,
+        thumb: Option<String>,
+        title: String,
+        artist: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -28,9 +44,7 @@ static TOOLS: OnceLock<ToolPaths> = OnceLock::new();
 
 fn on_path(name: &str, flag: &str) -> bool {
     let mut c = Command::new(name);
-    c.arg(flag)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    c.arg(flag).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -64,7 +78,10 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
         .user_agent("vivarium")
         .build()
         .map_err(|e| e.to_string())?;
-    let mut resp = client.get(url).send().map_err(|e| format!("Download failed: {e}"))?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("Download failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {} while downloading tool.", resp.status()));
     }
@@ -114,8 +131,13 @@ fn ensure_tools(bin_dir: &Path) -> Result<(), String> {
             let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-                if entry.name().map_err(|e| e.to_string())?.ends_with("/bin/ffmpeg.exe") {
-                    let mut out = std::fs::File::create(&ffmpeg_dest).map_err(|e| e.to_string())?;
+                if entry
+                    .name()
+                    .map_err(|e| e.to_string())?
+                    .ends_with("/bin/ffmpeg.exe")
+                {
+                    let mut out =
+                        std::fs::File::create(&ffmpeg_dest).map_err(|e| e.to_string())?;
                     std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
                     break;
                 }
@@ -124,7 +146,9 @@ fn ensure_tools(bin_dir: &Path) -> Result<(), String> {
         }
         #[cfg(not(windows))]
         {
-            return Err("ffmpeg not found on PATH. Please install ffmpeg via your package manager.".into());
+            return Err(
+                "ffmpeg not found on PATH. Please install ffmpeg via your package manager.".into(),
+            );
         }
     }
 
@@ -164,11 +188,14 @@ fn ytdlp(bin_dir: &Path) -> Command {
     let tools = resolve_tools(bin_dir);
     let mut c = Command::new(&tools.ytdlp);
     c.args([
-        "--encoding", "utf-8",
+        "--encoding",
+        "utf-8",
         "--no-playlist",
         "-4",
-        "--sleep-requests", "1",
-        "--cookies-from-browser", "firefox",
+        "--sleep-requests",
+        "1",
+        "--cookies-from-browser",
+        "firefox",
     ]);
     if let Some(dir) = &tools.ffmpeg_dir {
         c.arg("--ffmpeg-location").arg(dir);
@@ -231,21 +258,38 @@ fn download(
     let mut artist = String::new();
     let mut file: Option<PathBuf> = None;
     let output_tpl = if total > 1 {
-        format!("%(album,playlist_title,title).100B/{:02} - %(title).150B [%(id)s].%(ext)s", index + 1)
+        format!(
+            "%(album,playlist_title,title).100B/{:02} - %(title).150B [%(id)s].%(ext)s",
+            index + 1
+        )
     } else {
         "%(album,playlist_title,title).100B/%(title).150B [%(id)s].%(ext)s".to_string()
     };
     let mut cmd = ytdlp(bin_dir);
-    cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "flac", "--audio-quality", "0"])
-        .args(["--embed-metadata", "--embed-thumbnail"])
-        .args(["--write-thumbnail", "--convert-thumbnails", "jpg"])
-        .args(["--no-simulate", "--progress", "--newline"])
-        .args(["--progress-template", "download:PRG\t%(progress._percent_str)s\t%(progress._speed_str)s\t%(progress._total_bytes_str)s\t%(progress._eta_str)s"])
-        .args(["--print", "before_dl:META\t%(title)s\t%(artist,uploader|)s"])
-        .args(["--print", "after_move:FILE\t%(filepath)s"])
-        .arg("-P")
-        .arg(dir)
-        .args(["-o", &output_tpl, "--", url]);
+    cmd.args([
+        "-f",
+        "bestaudio/best",
+        "-x",
+        "--audio-format",
+        "flac",
+        "--audio-quality",
+        "0",
+    ])
+    .args(["--embed-metadata", "--embed-thumbnail"])
+    .args(["--write-thumbnail", "--convert-thumbnails", "jpg"])
+    .args(["--no-simulate", "--progress", "--newline"])
+    .args([
+        "--progress-template",
+        "download:PRG\t%(progress._percent_str)s\t%(progress._speed_str)s\t%(progress._total_bytes_str)s\t%(progress._eta_str)s",
+    ])
+    .args([
+        "--print",
+        "before_dl:META\t%(title)s\t%(artist,uploader|)s",
+    ])
+    .args(["--print", "after_move:FILE\t%(filepath)s"])
+    .arg("-P")
+    .arg(dir)
+    .args(["-o", &output_tpl, "--", url]);
 
     run(cmd, |line| {
         let f: Vec<&str> = line.split('\t').collect();
@@ -253,7 +297,12 @@ fn download(
             ["META", t, a] => {
                 title = t.to_string();
                 artist = a.to_string();
-                let _ = ch.send(PressEvent::Meta { index, total, title: title.clone(), artist: artist.clone() });
+                let _ = ch.send(PressEvent::Meta {
+                    index,
+                    total,
+                    title: title.clone(),
+                    artist: artist.clone(),
+                });
             }
             ["PRG", pct, speed, size, eta] => {
                 let _ = ch.send(PressEvent::Progress {
@@ -281,15 +330,31 @@ fn download(
 }
 
 #[tauri::command]
-pub async fn press_start(app: AppHandle, url: String, on_event: Channel<PressEvent>) -> Result<PressResult, String> {
+pub async fn press_start(
+    app: AppHandle,
+    url: String,
+    on_event: Channel<PressEvent>,
+) -> Result<PressResult, String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("Paste a full web link.".into());
     }
-    let dir = app.path().audio_dir().map_err(|e| e.to_string())?.join("Vivarium");
+    let dir = app
+        .path()
+        .audio_dir()
+        .map_err(|e| e.to_string())?
+        .join("Vivarium");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("art");
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("art");
     std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
-    let bin_dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("bin");
+    let bin_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("bin");
     std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let app_bg = app.clone();
 
@@ -297,7 +362,13 @@ pub async fn press_start(app: AppHandle, url: String, on_event: Channel<PressEve
         ensure_tools(&bin_dir)?;
         let mut urls = Vec::new();
         let mut list = ytdlp(&bin_dir);
-        list.args(["--flat-playlist", "--print", "%(webpage_url,url)s", "--", &url]);
+        list.args([
+            "--flat-playlist",
+            "--print",
+            "%(webpage_url,url)s",
+            "--",
+            &url,
+        ]);
         run(list, |l| {
             if l.starts_with("http") {
                 urls.push(l.to_string())
@@ -317,7 +388,16 @@ pub async fn press_start(app: AppHandle, url: String, on_event: Channel<PressEve
             return Err(last_error);
         }
         let _ = app_bg.emit("library-changed", ());
-        Ok(PressResult { dir: dir.to_string_lossy().into_owned(), failed })
+        let app_discog = app_bg.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = crate::run_discography_pass(&app_discog).await {
+                println!("[discog] post-press pass failed: {e}");
+            }
+        });
+        Ok(PressResult {
+            dir: dir.to_string_lossy().into_owned(),
+            failed,
+        })
     })
     .await
     .map_err(|e| e.to_string())?

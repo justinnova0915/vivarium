@@ -1,6 +1,6 @@
 use crate::core::TrackInfo;
 use bzip2::read::BzDecoder;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
@@ -979,7 +979,7 @@ fn collect_candidates_sqlite(
     candidates
 }
 
-pub async fn resolve_library<F>(tracks: &mut [TrackInfo], mut on_progress: F)
+pub async fn resolve_library<F>(tracks: &mut [TrackInfo], app_data_dir: &Path, mut on_progress: F)
 where
     F: FnMut(&[TrackInfo]),
 {
@@ -990,37 +990,58 @@ where
     let dry_run = env::var("DISCOGRAPHY_DRY_RUN")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let db_path = env::var("MB_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
+    let full_pass = env::var("DISCOGRAPHY_FULL_PASS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let db_path = env::var("MB_DB_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| app_data_dir.join(DEFAULT_DB_PATH));
 
     if let Ok(dump_path) = env::var("MB_DUMP_PATH") {
         if !dump_path.trim().is_empty()
-            && (!Path::new(&db_path).exists() || env::var("MB_REBUILD").is_ok())
+            && (!db_path.exists() || env::var("MB_REBUILD").is_ok())
         {
-            build_pruned_sqlite(dump_path.trim(), &db_path, tracks)
+            let db_path_str = db_path.to_string_lossy();
+            build_pruned_sqlite(dump_path.trim(), &db_path_str, tracks)
                 .expect("Failed building pruned MusicBrainz SQLite DB");
         }
     }
 
-    if !Path::new(&db_path).exists() {
+    if !db_path.exists() {
         return;
     }
     let Ok(conn) = Connection::open(&db_path) else {
         return;
     };
 
-
     println!(
-        "[discog] started (v{RESOLVER_VERSION}, local MB SQLite) | total_tracks={} filter={:?} dry_run={}",
+        "[discog] started (v{RESOLVER_VERSION}, local MB SQLite) | total_tracks={} filter={:?} dry_run={} full_pass={}",
         tracks.len(),
         artist_filter,
-        dry_run
+        dry_run,
+        full_pass
     );
 
-    // Phase 1: Collect candidates across the library and count how many tracks each release_group covers
-    let mut per_track_cands: Vec<(usize, Vec<Candidate>)> = Vec::with_capacity(tracks.len());
+    // Phase 1: Seed coverage from already-resolved v13 tracks (unless full_pass),
+    // and only query SQLite for tracks that still need evaluation.
+    let mut per_track_cands: Vec<(usize, Vec<Candidate>)> = Vec::new();
     let mut rg_coverage: HashMap<String, usize> = HashMap::new();
+    let mut queried = 0usize;
 
     for i in 0..tracks.len() {
+        let already_v13 =
+            tracks[i].discography_checked && tracks[i].resolver_version == RESOLVER_VERSION;
+        if already_v13 && !full_pass {
+            if let Some(ref gid) = tracks[i].release_group {
+                *rg_coverage.entry(gid.clone()).or_insert(0) += 1;
+            }
+            continue;
+        }
+
         let artist = tracks[i].artist.as_deref().unwrap_or("").trim();
         let title = tracks[i].title.as_deref().unwrap_or("").trim();
         if artist.is_empty() || title.is_empty() {
@@ -1031,6 +1052,7 @@ where
         } else {
             0
         };
+        queried += 1;
         let cands = collect_candidates_sqlite(&conn, artist, title, duration_ms);
         let distinct_rgs: HashSet<String> = cands.iter().map(|c| c.rg_gid.clone()).collect();
         for gid in distinct_rgs {
@@ -1041,9 +1063,10 @@ where
 
     // Phase 2: Rank candidates with library coherence tie-breaking
     let mut processed = 0usize;
+    let mut stamped_misses = 0usize;
 
     for (i, mut cands) in per_track_cands {
-        if tracks[i].discography_checked && tracks[i].resolver_version == 13 {
+        if tracks[i].discography_checked && tracks[i].resolver_version == RESOLVER_VERSION {
             continue;
         }
         let artist = tracks[i].artist.as_deref().unwrap_or("").trim().to_string();
@@ -1093,17 +1116,24 @@ where
                 tracks[i].disc = Some(winner.disc_num);
                 tracks[i].release_group = Some(winner.rg_gid);
                 tracks[i].discography_checked = true;
-                tracks[i].resolver_version = 13;
+                tracks[i].resolver_version = RESOLVER_VERSION;
                 processed += 1;
             }
         } else {
             println!("[NO MATCH] {} - {}", artist, title);
+            if !dry_run {
+                tracks[i].discography_checked = true;
+                tracks[i].resolver_version = RESOLVER_VERSION;
+                stamped_misses += 1;
+            }
         }
     }
 
-    if !dry_run && processed > 0 {
+    if !dry_run && (processed > 0 || stamped_misses > 0) {
         on_progress(tracks);
     }
 
-    println!("[discog] finished (updated={processed})");
+    println!(
+        "[discog] finished (queried={queried}, updated={processed}, stamped_misses={stamped_misses})"
+    );
 }

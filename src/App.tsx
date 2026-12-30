@@ -369,16 +369,38 @@ export default function App() {
       .catch(() => {});
   }, [runDiscographyResolve]);
 
-  useEffect(() => {
-    let un: (() => void) | undefined;
-    listen("library-changed", () => {
+useEffect(() => {
+    let dead = false;
+    let unChanged: (() => void) | undefined;
+    let unDiscog: (() => void) | undefined;
+
+    const refresh = () => {
       loadLibrary()
-        .then((raws) => setLib(toTracks(raws)))
+        .then((raws) => {
+          if (!dead) setLib(toTracks(raws));
+        })
         .catch(() => {});
-    })
-      .then((u) => { un = u; })
+    };
+
+    listen("library-changed", refresh)
+      .then((u) => {
+        if (dead) u();
+        else unChanged = u;
+      })
       .catch(() => {});
-    return () => un?.();
+
+    listen("discography-updated", refresh)
+      .then((u) => {
+        if (dead) u();
+        else unDiscog = u;
+      })
+      .catch(() => {});
+
+    return () => {
+      dead = true;
+      unChanged?.();
+      unDiscog?.();
+    };
   }, []);
 
   const loadAudioFile = async (t: Track, seekSec: number | null = null) => {

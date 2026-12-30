@@ -1,33 +1,48 @@
+mod audio;
 mod core;
+mod discord;
 mod discography;
 mod library;
 mod lyrics;
 mod press;
 mod watcher;
-mod audio;
-mod discord;
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 use tauri::{ipc::Response, AppHandle, Emitter, Manager, State};
 
 #[derive(Default)]
 struct Allowed(Mutex<Vec<PathBuf>>);
 
-static RESOLVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RESOLVING: AtomicBool = AtomicBool::new(false);
+static PENDING_RESOLVE: AtomicBool = AtomicBool::new(false);
 
 fn cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let d = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("art");
+    let d = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("art");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(d)
 }
 
 fn lyrics_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let d = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("lyrics");
+    let d = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("lyrics");
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(d)
 }
 
-/// returns path to library JSON file 
+/// returns path to library JSON file
 fn library_file(app: &AppHandle) -> Result<PathBuf, String> {
     let d = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -62,10 +77,16 @@ fn copy_resolved(from: &core::TrackInfo, to: &mut core::TrackInfo) {
 }
 
 /// Writes only the resolver's fields, so a concurrent rescan isn't reverted.
-fn save_resolved(file: &std::path::Path, tracks: &[core::TrackInfo]) -> Result<library::LibraryStore, String> {
+fn save_resolved(
+    file: &std::path::Path,
+    tracks: &[core::TrackInfo],
+) -> Result<library::LibraryStore, String> {
     let file = file.to_path_buf();
     let mut store = library::load(&file);
-    for t in tracks.iter().filter(|t| t.resolver_version == discography::RESOLVER_VERSION) {
+    for t in tracks
+        .iter()
+        .filter(|t| t.resolver_version == discography::RESOLVER_VERSION)
+    {
         let key = library::norm_key(std::path::Path::new(&t.path));
         if let Some(stored) = store.tracks.get_mut(&key) {
             copy_resolved(t, stored);
@@ -75,24 +96,64 @@ fn save_resolved(file: &std::path::Path, tracks: &[core::TrackInfo]) -> Result<l
     Ok(store)
 }
 
-/// Clears the "already running" flag on every exit, including errors.
-struct ResolveGuard;
+/// Clears the "already running" flag on every exit, and drains any queued pass.
+struct ResolveGuard<'a> {
+    app: &'a AppHandle,
+}
 
-impl Drop for ResolveGuard {
+impl Drop for ResolveGuard<'_> {
     fn drop(&mut self) {
-        RESOLVING.store(false, std::sync::atomic::Ordering::SeqCst);
+        RESOLVING.store(false, Ordering::SeqCst);
+        if PENDING_RESOLVE.swap(false, Ordering::SeqCst) {
+            let app = self.app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = run_discography_pass(&app).await;
+            });
+        }
     }
+}
+
+pub(crate) async fn run_discography_pass(app: &AppHandle) -> Result<Vec<core::TrackInfo>, String> {
+    if RESOLVING.swap(true, Ordering::SeqCst) {
+        PENDING_RESOLVE.store(true, Ordering::SeqCst);
+        println!("[discog] already running, queued follow-up pass");
+        let file = library_file(app)?;
+        return Ok(library::sorted_tracks(&library::load(&file)));
+    }
+
+    let _guard = ResolveGuard { app };
+
+    let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&app_data_dir).map_err(|e| e.to_string())?;
+    let file = app_data_dir.join("library.json");
+    let mut tracks: Vec<core::TrackInfo> = library::load(&file).tracks.values().cloned().collect();
+
+    discography::resolve_library(&mut tracks, &app_data_dir, |updated| {
+        if let Err(e) = save_resolved(&file, updated) {
+            println!("[discog] could not save: {e}");
+        }
+    })
+    .await;
+
+    let store = save_resolved(&file, &tracks)?;
+    let _ = app.emit("discography-updated", ());
+    Ok(library::sorted_tracks(&store))
 }
 
 /// Drops any tracked files that no longer exist on disk.
 fn prune_missing(store: &mut library::LibraryStore) -> bool {
     let before = store.tracks.len();
-    store.tracks.retain(|_, t| std::path::Path::new(&t.path).exists());
+    store
+        .tracks
+        .retain(|_, t| std::path::Path::new(&t.path).exists());
     store.tracks.len() != before
 }
 
 #[tauri::command]
-async fn load_library(app: AppHandle, allowed: State<'_, Allowed>) -> Result<Vec<core::TrackInfo>, String> {
+async fn load_library(
+    app: AppHandle,
+    allowed: State<'_, Allowed>,
+) -> Result<Vec<core::TrackInfo>, String> {
     let file = library_file(&app)?;
     let (store, tracks) = tauri::async_runtime::spawn_blocking(move || {
         let mut store = library::load(&file);
@@ -110,7 +171,11 @@ async fn load_library(app: AppHandle, allowed: State<'_, Allowed>) -> Result<Vec
 }
 
 #[tauri::command]
-async fn add_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Result<Vec<core::TrackInfo>, String> {
+async fn add_folder(
+    app: AppHandle,
+    allowed: State<'_, Allowed>,
+    path: String,
+) -> Result<Vec<core::TrackInfo>, String> {
     let file = library_file(&app)?;
     let cache = cache_dir(&app)?;
     let root = PathBuf::from(&path);
@@ -154,13 +219,19 @@ async fn add_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -
 }
 
 #[tauri::command]
-fn remove_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Result<Vec<core::TrackInfo>, String> {
+fn remove_folder(
+    app: AppHandle,
+    allowed: State<'_, Allowed>,
+    path: String,
+) -> Result<Vec<core::TrackInfo>, String> {
     let file = library_file(&app)?;
     let target = library::norm_key(std::path::Path::new(&path));
     let prefix = folder_prefix(std::path::Path::new(&path));
     let mut store = library::load(&file);
 
-    store.folders.retain(|f| library::norm_key(std::path::Path::new(f)) != target);
+    store
+        .folders
+        .retain(|f| library::norm_key(std::path::Path::new(f)) != target);
     store.tracks.retain(|_, t| {
         let tk = library::norm_key(std::path::Path::new(&t.path));
         tk != target && !tk.starts_with(&prefix)
@@ -172,14 +243,24 @@ fn remove_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> R
 }
 
 #[tauri::command]
-async fn scan_folder(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Result<Vec<core::TrackInfo>, String> {
+async fn scan_folder(
+    app: AppHandle,
+    allowed: State<'_, Allowed>,
+    path: String,
+) -> Result<Vec<core::TrackInfo>, String> {
     add_folder(app, allowed, path).await
 }
 
 /// Raw bytes for audio / images. Only files under a scanned folder, the art cache, or Music/Vivarium.
 #[tauri::command]
-fn read_file(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Result<Response, String> {
-    let p = PathBuf::from(&path).canonicalize().map_err(|e| e.to_string())?;
+fn read_file(
+    app: AppHandle,
+    allowed: State<'_, Allowed>,
+    path: String,
+) -> Result<Response, String> {
+    let p = PathBuf::from(&path)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
     let mut ok = allowed
         .0
         .lock()
@@ -210,7 +291,13 @@ fn read_file(app: AppHandle, allowed: State<'_, Allowed>, path: String) -> Resul
 }
 
 #[tauri::command]
-async fn fetch_art(app: AppHandle, artist: String, title: String, album: String, attempt: usize) -> Result<Option<core::Found>, String> {
+async fn fetch_art(
+    app: AppHandle,
+    artist: String,
+    title: String,
+    album: String,
+    attempt: usize,
+) -> Result<Option<core::Found>, String> {
     let cache = cache_dir(&app)?;
     Ok(core::fetch_art(&artist, &title, &album, attempt, &cache).await)
 }
@@ -287,36 +374,25 @@ fn audio_analysis(player: State<'_, audio::AudioPlayer>) -> tauri::ipc::Response
     push_f32(if a.ended { 1.0 } else { 0.0 });
     push_f32(a.level_l);
     push_f32(a.level_r);
-    for &v in &a.wave_l { push_f32(v); }
-    for &v in &a.wave_r { push_f32(v); }
-    for &v in &a.scope { push_f32(v); }
-    for &v in &a.spectrum { push_f32(v); }
+    for &v in &a.wave_l {
+        push_f32(v);
+    }
+    for &v in &a.wave_r {
+        push_f32(v);
+    }
+    for &v in &a.scope {
+        push_f32(v);
+    }
+    for &v in &a.spectrum {
+        push_f32(v);
+    }
 
     tauri::ipc::Response::new(out)
 }
 
 #[tauri::command]
 async fn resolve_discography(app: AppHandle) -> Result<Vec<core::TrackInfo>, String> {
-    if RESOLVING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        println!("[discog] already running, skipping duplicate call");
-        let file = library_file(&app)?;
-        return Ok(library::sorted_tracks(&library::load(&file)));
-    }
-
-    let _guard = ResolveGuard;
-
-    let file = library_file(&app)?;
-    let mut tracks: Vec<core::TrackInfo> = library::load(&file).tracks.values().cloned().collect();
-
-    discography::resolve_library(&mut tracks, |updated| {
-        if let Err(e) = save_resolved(&file, updated) {
-            println!("[discog] could not save: {e}");
-        }
-    })
-    .await;
-
-    let store = save_resolved(&file, &tracks)?;
-    Ok(library::sorted_tracks(&store))
+    run_discography_pass(&app).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -331,7 +407,13 @@ pub fn run() {
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let folders: Vec<PathBuf> = library_file(&app_handle)
-                .map(|file| library::load(&file).folders.into_iter().map(PathBuf::from).collect())
+                .map(|file| {
+                    library::load(&file)
+                        .folders
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect()
+                })
                 .unwrap_or_default();
             let w = watcher::start(folders, move || {
                 let _ = app_handle.emit("library-changed", ());
