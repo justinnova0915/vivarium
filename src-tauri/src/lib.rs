@@ -68,12 +68,16 @@ fn folder_prefix(dir: &std::path::Path) -> String {
 }
 
 fn copy_resolved(from: &core::TrackInfo, to: &mut core::TrackInfo) {
+    if to.album_locked {
+        return;
+    }
     to.album = from.album.clone();
     to.disc = from.disc;
     to.track = from.track;
     to.release_group = from.release_group.clone();
     to.discography_checked = from.discography_checked;
     to.resolver_version = from.resolver_version;
+    to.album_locked = from.album_locked;
 }
 
 /// Writes only the resolver's fields, so a concurrent rescan isn't reverted.
@@ -89,7 +93,9 @@ fn save_resolved(
     {
         let key = library::norm_key(std::path::Path::new(&t.path));
         if let Some(stored) = store.tracks.get_mut(&key) {
-            copy_resolved(t, stored);
+            if !stored.album_locked {
+                copy_resolved(t, stored);
+            }
         }
     }
     library::save(&file, &store)?;
@@ -199,9 +205,17 @@ async fn add_folder(
 
     for mut t in scanned {
         let key = library::norm_key(std::path::Path::new(&t.path));
-        // Unchanged file: keep what the resolver found.
+        // Always keep manually locked song assignments; otherwise keep unchanged v13 resolves.
         if let Some(old) = previous.get(&key) {
-            if old.resolver_version == discography::RESOLVER_VERSION
+            if old.album_locked {
+                t.album = old.album.clone();
+                t.disc = old.disc;
+                t.track = old.track;
+                t.release_group = old.release_group.clone();
+                t.discography_checked = true;
+                t.resolver_version = discography::RESOLVER_VERSION;
+                t.album_locked = true;
+            } else if old.resolver_version == discography::RESOLVER_VERSION
                 && old.title == t.title
                 && old.artist == t.artist
                 && old.tag_album == t.tag_album
@@ -215,6 +229,20 @@ async fn add_folder(
     prune_missing(&mut store);
     library::save(&file, &store)?;
     sync_allowed(&allowed, &store);
+
+    let has_unchecked = store.tracks.values().any(|t| {
+        !t.album_locked
+            && !(t.discography_checked && t.resolver_version == discography::RESOLVER_VERSION)
+    });
+    if has_unchecked {
+        let app_discog = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = run_discography_pass(&app_discog).await {
+                println!("[discog] post-scan pass failed: {e}");
+            }
+        });
+    }
+
     Ok(library::sorted_tracks(&store))
 }
 
@@ -249,6 +277,44 @@ async fn scan_folder(
     path: String,
 ) -> Result<Vec<core::TrackInfo>, String> {
     add_folder(app, allowed, path).await
+}
+
+#[tauri::command]
+fn set_track_album(
+    app: AppHandle,
+    allowed: State<'_, Allowed>,
+    path: String,
+    album: Option<String>,
+    lock: bool,
+) -> Result<Vec<core::TrackInfo>, String> {
+    let file = library_file(&app)?;
+    let key = library::norm_key(std::path::Path::new(&path));
+    let mut store = library::load(&file);
+
+    let cleaned = album.and_then(|a| {
+        let t = a.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    });
+
+    if let Some(track) = store.tracks.get_mut(&key) {
+        track.album = cleaned;
+        track.album_locked = lock;
+        if lock {
+            track.discography_checked = true;
+            track.resolver_version = discography::RESOLVER_VERSION;
+        }
+    } else {
+        return Err("Track not found in library.".into());
+    }
+
+    library::save(&file, &store)?;
+    sync_allowed(&allowed, &store);
+    let _ = app.emit("library-changed", ());
+    Ok(library::sorted_tracks(&store))
 }
 
 /// Raw bytes for audio / images. Only files under a scanned folder, the art cache, or Music/Vivarium.
@@ -427,6 +493,7 @@ pub fn run() {
             remove_folder,
             scan_folder,
             resolve_discography,
+            set_track_album,
             read_file,
             fetch_art,
             import_art,

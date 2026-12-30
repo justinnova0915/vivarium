@@ -1,7 +1,9 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import type { ThreeEvent } from "@react-three/fiber";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import * as THREE from "three";
+import { Button } from "../components/Button";
 import {
   drawCroppedArt,
   drawGrooveCanvas,
@@ -19,6 +21,7 @@ import {
 } from "../lib/media";
 import { BoxMaterials, NO_RAYCAST } from "../components/jacket3d";
 import "./Inspect.css";
+import "./AlbumEditor.css";
 
 export type InspectTrack = {
   id: string;
@@ -26,6 +29,12 @@ export type InspectTrack = {
   title: string;
   artist: string;
   duration: number;
+};
+
+export type AlbumOption = {
+  album: string;
+  artist: string;
+  art?: string | null;
 };
 
 export type OccluderBox = {
@@ -39,7 +48,6 @@ export type OccluderBox = {
 };
 
 export type InspectOrigin = {
-  /** Source scene's lighting, so the handoff can fade instead of snapping. */
   light?: { x: number; y: number; ambient: number };
   x: number;
   y: number;
@@ -85,7 +93,13 @@ type Props = {
   onPlayTrackNext?: (track: InspectTrack) => void;
   onAddTrackQueue?: (track: InspectTrack) => void;
   onRemove?: () => void;
+  existingAlbums?: AlbumOption[];
+  onSaveAlbum?: (album: string | null, lock: boolean, trackPaths: string[]) => Promise<void> | void;
 };
+
+type Slot = { album: string; sub: string; art?: string | null; isNew?: boolean };
+type WindowSlot = { slot: Slot; index: number };
+type SlotRefMap = Map<number, THREE.Group | null>;
 
 const J = 280;
 const CARD_T = 1.4;
@@ -108,10 +122,10 @@ const OCCLUDER_INDICES = Array.from({ length: MAX_OCCLUDERS }, (_, i) => i);
 const ENTER_MS = 380;
 const EXIT_MS = 320;
 const PLAY_EXIT_MS = 820;
+const EDITOR_FLIP_MS = 360;
 const REST_Y = 20;
 const MAX_SCRIM_ALPHA = 0.94;
 const MAX_SHADOW_ALPHA = 0.14;
-/** Crossfade from the landed sleeve to the real one underneath. */
 const LAND_FADE_MS = 320;
 const IMG_WAIT_FALLBACK_MS = 70;
 
@@ -121,6 +135,10 @@ const LIST_TOP = 176;
 const LIST_BOTTOM = 974;
 const LIST_VIEW_H = LIST_BOTTOM - LIST_TOP;
 const ROW_H = 68;
+
+const SLEEVE_W = 200;
+const SLOT_SPACING = 228;
+const WHEEL_WINDOW = 5;
 
 const BTN_PLAY = { x: 724, w: 86, label: "PLAY" };
 const BTN_NEXT = { x: 820, w: 82, label: "NEXT" };
@@ -135,6 +153,268 @@ const EMPTY_ITEM: InspectItem = {
   art: null,
   tracks: [],
 };
+
+const norm = (s: string) => s.trim().toLowerCase();
+
+const imageCache = new Map<string, HTMLImageElement>();
+const inflightImages = new Map<string, Promise<HTMLImageElement | null>>();
+
+function loadDecodedImage(url: string): Promise<HTMLImageElement | null> {
+  const cached = imageCache.get(url) ?? getCachedImage(url);
+  if (cached && cached.complete && cached.naturalWidth > 0) {
+    imageCache.set(url, cached);
+    return Promise.resolve(cached);
+  }
+  const existing = inflightImages.get(url);
+  if (existing) return existing;
+
+  const p = new Promise<HTMLImageElement | null>((resolve) => {
+    const el = new Image();
+    if (
+      !url.startsWith("blob:") &&
+      !url.startsWith("data:") &&
+      !url.startsWith("asset:") &&
+      !url.startsWith("http://asset.localhost")
+    ) {
+      el.crossOrigin = "anonymous";
+    }
+    el.decoding = "async";
+    el.src = url;
+
+    const finish = () => {
+      inflightImages.delete(url);
+      if (el.naturalWidth > 0) {
+        imageCache.set(url, el);
+        registerImage(url, el);
+        resolve(el);
+      } else {
+        resolve(null);
+      }
+    };
+
+    if (typeof el.decode === "function") {
+      el.decode().then(finish).catch(() => {
+        el.onload = finish;
+        el.onerror = () => {
+          inflightImages.delete(url);
+          resolve(null);
+        };
+      });
+    } else {
+      el.onload = finish;
+      el.onerror = () => {
+        inflightImages.delete(url);
+        resolve(null);
+      };
+    }
+  });
+
+  inflightImages.set(url, p);
+  return p;
+}
+
+function JacketShell3D({
+  size = J,
+  frontTex,
+}: {
+  size?: number;
+  frontTex: THREE.Texture;
+}) {
+  const scale = size / J;
+  const edgeColor = "#bcbab4";
+  const innerColor = "#242422";
+
+  return (
+    <group scale={scale}>
+      <mesh raycast={NO_RAYCAST} position={[0, 0, (CAVITY + CARD_T) / 2]}>
+        <boxGeometry args={[J, J, CARD_T]} />
+        <BoxMaterials
+          roughness={0.88}
+          faces={[
+            edgeColor,
+            edgeColor,
+            edgeColor,
+            edgeColor,
+            { color: "#d6d5d0", roughness: 0.85 },
+            { color: innerColor, roughness: 0.96 },
+          ]}
+        />
+      </mesh>
+      <mesh
+        position={[0, 0, (CAVITY + CARD_T) / 2 + CARD_T / 2 + 0.08]}
+        raycast={NO_RAYCAST}
+      >
+        <planeGeometry args={[J, J]} />
+        <meshStandardMaterial map={frontTex} roughness={0.82} />
+      </mesh>
+
+      <mesh position={[0, 0, -(CAVITY + CARD_T) / 2]} raycast={NO_RAYCAST}>
+        <boxGeometry args={[J, J, CARD_T]} />
+        <BoxMaterials
+          roughness={0.88}
+          faces={[
+            edgeColor,
+            edgeColor,
+            edgeColor,
+            edgeColor,
+            { color: innerColor, roughness: 0.96 },
+            { color: "#ecebe6", roughness: 0.88 },
+          ]}
+        />
+      </mesh>
+
+      <mesh position={[-J / 2 + WALL / 2, 0, 0]} raycast={NO_RAYCAST}>
+        <boxGeometry args={[WALL, J, CAVITY]} />
+        <meshStandardMaterial color={edgeColor} roughness={0.88} />
+      </mesh>
+      <mesh position={[0, J / 2 - WALL / 2, 0]} raycast={NO_RAYCAST}>
+        <boxGeometry args={[J - WALL, WALL, CAVITY]} />
+        <meshStandardMaterial color={edgeColor} roughness={0.88} />
+      </mesh>
+      <mesh position={[0, -J / 2 + WALL / 2, 0]} raycast={NO_RAYCAST}>
+        <boxGeometry args={[J - WALL, WALL, CAVITY]} />
+        <meshStandardMaterial color={edgeColor} roughness={0.88} />
+      </mesh>
+    </group>
+  );
+}
+
+const WheelSleeve3D = memo(function WheelSleeve3D({
+  slot,
+  index,
+  focused,
+  hovered,
+  grooveTex,
+  sheenTex,
+  onFocus,
+  onHover,
+}: {
+  slot: Slot;
+  index: number;
+  focused: boolean;
+  hovered: boolean;
+  grooveTex: THREE.Texture;
+  sheenTex: THREE.Texture;
+  onFocus: (idx: number) => void;
+  onHover: (idx: number | null) => void;
+}) {
+  const discRef = useRef<THREE.Group>(null);
+  const [img, setImg] = useState<HTMLImageElement | null>(() =>
+    slot.art ? imageCache.get(slot.art) ?? getCachedImage(slot.art) ?? null : null
+  );
+
+  useEffect(() => {
+    const url = slot.art;
+    if (!url) {
+      setImg(null);
+      return;
+    }
+    const cached = imageCache.get(url) ?? getCachedImage(url);
+    if (cached && cached.complete && cached.naturalWidth > 0) {
+      imageCache.set(url, cached);
+      setImg(cached);
+      return;
+    }
+    let dead = false;
+    loadDecodedImage(url).then((el) => {
+      if (!dead && el) setImg(el);
+    });
+    return () => {
+      dead = true;
+    };
+  }, [slot.art]);
+
+  const accent = focused || hovered;
+
+  const { frontCanvas, frontTex, labelCanvas, labelTex } = useMemo(() => {
+    const fc = document.createElement("canvas");
+    fc.width = fc.height = 512;
+    const ft = new THREE.CanvasTexture(fc);
+    ft.colorSpace = THREE.SRGBColorSpace;
+    ft.anisotropy = 4;
+
+    const lc = document.createElement("canvas");
+    lc.width = lc.height = 256;
+    const lt = new THREE.CanvasTexture(lc);
+    lt.colorSpace = THREE.SRGBColorSpace;
+    lt.anisotropy = 2;
+
+    return { frontCanvas: fc, frontTex: ft, labelCanvas: lc, labelTex: lt };
+  }, []);
+
+  useEffect(
+    () => () => {
+      frontTex.dispose();
+      labelTex.dispose();
+    },
+    [frontTex, labelTex]
+  );
+
+  useEffect(() => {
+    const g = frontCanvas.getContext("2d")!;
+    drawCroppedArt(g, img, slot.isNew ? `+ ${slot.album}` : slot.album, 512, { font: FONT_STACK });
+    g.strokeStyle = accent ? "#ff4f1f" : "rgba(23,23,22,0.28)";
+    g.lineWidth = accent ? 10 : 3;
+    g.strokeRect(1.5, 1.5, 509, 509);
+    frontTex.needsUpdate = true;
+
+    drawLabelCanvas(labelCanvas, img, slot.album, slot.sub, {
+      spindleR: 11,
+      border: true,
+      font: FONT_STACK,
+    });
+    labelTex.needsUpdate = true;
+  }, [frontCanvas, frontTex, labelCanvas, labelTex, slot.album, slot.sub, slot.isNew, img, accent]);
+
+  const goalSlide = focused ? DISC_HOVER_PEEK * 0.65 : hovered ? DISC_REST : DISC_TUCKED;
+
+  useFrame((_, dtRaw) => {
+    if (!discRef.current) return;
+    const dt = Math.min(dtRaw, 0.05);
+    discRef.current.position.x += (goalSlide - discRef.current.position.x) * (1 - Math.exp(-dt * 12));
+  });
+
+  return (
+    <group
+      name={`wheel-slot-${index}`}
+      onPointerOver={(e: ThreeEvent<PointerEvent>) => {
+        e.stopPropagation();
+        onHover(index);
+      }}
+      onPointerOut={() => onHover(null)}
+      onClick={(e: ThreeEvent<MouseEvent>) => {
+        e.stopPropagation();
+        onFocus(index);
+      }}
+    >
+      <group ref={discRef} position={[DISC_TUCKED, 0, 0]}>
+        <group>
+          <mesh rotation={[Math.PI / 2, 0, 0]} raycast={NO_RAYCAST}>
+            <cylinderGeometry args={[SLEEVE_W * 0.44, SLEEVE_W * 0.44, 1.4, 72]} />
+            <meshStandardMaterial color="#111110" roughness={0.46} metalness={0.08} />
+          </mesh>
+          {[1, -1].map((side) => (
+            <group key={side} rotation={[0, side < 0 ? Math.PI : 0, 0]}>
+              <mesh position={[0, 0, 0.73]} raycast={NO_RAYCAST}>
+                <circleGeometry args={[SLEEVE_W * 0.438, 72]} />
+                <meshStandardMaterial map={grooveTex} roughness={0.38} metalness={0.12} />
+              </mesh>
+              <mesh position={[0, 0, 0.76]} raycast={NO_RAYCAST}>
+                <circleGeometry args={[SLEEVE_W * 0.136, 48]} />
+                <meshStandardMaterial map={labelTex} roughness={0.82} />
+              </mesh>
+              <mesh position={[0, 0, 0.79]} raycast={NO_RAYCAST}>
+                <circleGeometry args={[SLEEVE_W * 0.438, 72]} />
+                <meshBasicMaterial map={sheenTex} transparent opacity={0.2} depthWrite={false} />
+              </mesh>
+            </group>
+          ))}
+        </group>
+      </group>
+      <JacketShell3D size={SLEEVE_W} frontTex={frontTex} />
+    </group>
+  );
+});
 
 function shortestToFront(angle: number) {
   const rem = ((angle % TWO_PI) + TWO_PI) % TWO_PI;
@@ -158,7 +438,13 @@ function blendCamDistPx(fromDist: number, toDist: number, e: number) {
   return 1 / inv;
 }
 
-function originToPose(origin: InspectOrigin | null, w: number, h: number, worldPerPx: number, inspectCamDistPx: number) {
+function originToPose(
+  origin: InspectOrigin | null,
+  w: number,
+  h: number,
+  worldPerPx: number,
+  inspectCamDistPx: number
+) {
   if (!origin) {
     return { x: 0, y: -64, z: 0, scale: 0.84, rotX: 0, vpX: w / 2, vpY: h / 2, camDistPx: inspectCamDistPx };
   }
@@ -399,6 +685,11 @@ function drawBackCanvas(
     hover: BackHit;
     hasNext: boolean;
     hasAdd: boolean;
+    editor?: {
+      tracks: InspectTrack[];
+      selected: Set<string>;
+      moved: Set<string>;
+    };
   }
 ) {
   if (c.width !== TEX || c.height !== TEX) {
@@ -406,7 +697,7 @@ function drawBackCanvas(
     c.height = TEX;
   }
   const g = c.getContext("2d")!;
-  const { item, fmt, scrollY, hover, hasNext, hasAdd } = p;
+  const { item, fmt, scrollY, hover, hasNext, hasAdd, editor } = p;
 
   g.fillStyle = "#ecebe6";
   g.fillRect(0, 0, TEX, TEX);
@@ -423,11 +714,14 @@ function drawBackCanvas(
   g.font = `700 40px ${FONT_STACK}`;
   g.fillText(trimText(g, item.title, TEX - 210), 42, 74);
 
+  const listTracks = editor ? editor.tracks : item.tracks;
   const metaLine = [
     item.artist || "Unknown artist",
-    item.kind === "single" ? "CUT" : `${item.tracks.length} TRACK${item.tracks.length === 1 ? "" : "S"}`,
+    item.kind === "single" ? "CUT" : `${listTracks.length} TRACK${listTracks.length === 1 ? "" : "S"}`,
     item.duration ? fmt(item.duration) : "",
-  ].filter(Boolean).join("  ·  ");
+  ]
+    .filter(Boolean)
+    .join("  ·  ");
   g.fillStyle = "rgba(232,231,227,0.68)";
   g.font = `500 22px ${FONT_STACK}`;
   g.fillText(trimText(g, metaLine, TEX - 210), 42, 118);
@@ -446,18 +740,22 @@ function drawBackCanvas(
   g.rect(0, LIST_TOP, TEX, LIST_VIEW_H);
   g.clip();
 
-  const totalH = item.tracks.length * ROW_H;
+  const totalH = listTracks.length * ROW_H;
   const maxScroll = Math.max(0, totalH - LIST_VIEW_H);
   const clampedScroll = Math.max(0, Math.min(maxScroll, scrollY));
 
-  item.tracks.forEach((tr, i) => {
+  listTracks.forEach((tr, i) => {
     const ry = LIST_TOP + i * ROW_H - clampedScroll;
     if (ry + ROW_H < LIST_TOP || ry > LIST_BOTTOM) return;
 
-    const isActive = Boolean(item.isCurrent) && i === (item.activeTrackIdx ?? 0);
-    const isRowHov = hover?.row === i;
+    const isSelected = Boolean(editor?.selected.has(tr.key));
+    const isMoved = Boolean(editor?.moved.has(tr.key));
+    const isActive = !editor && Boolean(item.isCurrent) && i === (item.activeTrackIdx ?? 0);
+    const isRowHov = !editor && hover?.row === i;
 
-    if (isActive) {
+    if (isMoved) g.globalAlpha = 0.35;
+
+    if (isSelected || isActive) {
       g.fillStyle = "rgba(255, 79, 31, 0.16)";
       g.fillRect(24, ry, TEX - 62, ROW_H - 1);
       g.fillStyle = "#ff4f1f";
@@ -473,40 +771,84 @@ function drawBackCanvas(
     const midY = ry + ROW_H / 2;
     g.textBaseline = "middle";
 
-    g.fillStyle = isActive ? "#171716" : "rgba(23, 23, 22, 0.45)";
-    g.font = `700 20px ${FONT_STACK}`;
-    g.textAlign = "left";
-    g.fillText(String(i + 1).padStart(2, "0"), 44, midY);
+    if (editor) {
+      g.strokeStyle = isSelected ? "#ff4f1f" : "rgba(23,23,22,0.45)";
+      g.lineWidth = 3;
+      g.strokeRect(42, midY - 14, 28, 28);
+      if (isSelected) {
+        g.fillStyle = "#ff4f1f";
+        g.fillRect(48, midY - 8, 16, 16);
+      }
 
-    const durRight = hasNext || hasAdd ? 702 : BTN_PLAY.x - 16;
-    const titleMaxW = durRight - 102 - 96;
-    g.fillStyle = "#171716";
-    g.font = `${isActive ? 700 : 500} 24px ${FONT_STACK}`;
-    g.fillText(trimText(g, tr.title, Math.max(120, titleMaxW)), 96, midY);
+      g.fillStyle = "rgba(23, 23, 22, 0.45)";
+      g.font = `700 20px ${FONT_STACK}`;
+      g.textAlign = "left";
+      g.fillText(String(i + 1).padStart(2, "0"), 88, midY);
 
-    g.fillStyle = "rgba(23, 23, 22, 0.56)";
-    g.font = `500 20px ${FONT_STACK}`;
-    g.textAlign = "right";
-    g.fillText(tr.duration ? fmt(tr.duration) : "--:--", durRight, midY);
+      g.fillStyle = "#171716";
+      g.font = `${isSelected ? 700 : 500} 24px ${FONT_STACK}`;
+      g.fillText(trimText(g, tr.title, TEX - 260), 138, midY);
 
-    const drawChip = (b: { x: number; w: number; label: string }, action: "play" | "next" | "add") => {
-      const activeBtn = isRowHov && hover?.action === action;
-      const by = ry + 15;
-      const bh = 38;
-      g.fillStyle = activeBtn ? (action === "play" ? "#ff4f1f" : "#171716") : isRowHov ? "#e8e7e3" : "rgba(232,231,227,0.7)";
-      g.fillRect(b.x, by, b.w, bh);
-      g.strokeStyle = activeBtn ? (action === "play" ? "#b83714" : "#171716") : isRowHov ? "#171716" : "rgba(23,23,22,0.2)";
-      g.lineWidth = 2;
-      g.strokeRect(b.x + 1, by + 1, b.w - 2, bh - 2);
-      g.fillStyle = activeBtn ? (action === "play" ? "#171716" : "#e8e7e3") : isRowHov ? "#171716" : "rgba(23,23,22,0.6)";
-      g.font = `700 16px ${FONT_STACK}`;
-      g.textAlign = "center";
-      g.fillText(b.label, b.x + b.w / 2, midY + 0.5);
-    };
+      g.fillStyle = "rgba(23, 23, 22, 0.56)";
+      g.font = `500 20px ${FONT_STACK}`;
+      g.textAlign = "right";
+      g.fillText(tr.duration ? fmt(tr.duration) : "--:--", TEX - 44, midY);
+    } else {
+      g.fillStyle = isActive ? "#171716" : "rgba(23, 23, 22, 0.45)";
+      g.font = `700 20px ${FONT_STACK}`;
+      g.textAlign = "left";
+      g.fillText(String(i + 1).padStart(2, "0"), 44, midY);
 
-    drawChip(BTN_PLAY, "play");
-    if (hasNext) drawChip(BTN_NEXT, "next");
-    if (hasAdd) drawChip(BTN_ADD, "add");
+      const durRight = hasNext || hasAdd ? 702 : BTN_PLAY.x - 16;
+      const titleMaxW = durRight - 102 - 96;
+      g.fillStyle = "#171716";
+      g.font = `${isActive ? 700 : 500} 24px ${FONT_STACK}`;
+      g.fillText(trimText(g, tr.title, Math.max(120, titleMaxW)), 96, midY);
+
+      g.fillStyle = "rgba(23, 23, 22, 0.56)";
+      g.font = `500 20px ${FONT_STACK}`;
+      g.textAlign = "right";
+      g.fillText(tr.duration ? fmt(tr.duration) : "--:--", durRight, midY);
+
+      const drawChip = (b: { x: number; w: number; label: string }, action: "play" | "next" | "add") => {
+        const activeBtn = isRowHov && hover?.action === action;
+        const by = ry + 15;
+        const bh = 38;
+        g.fillStyle = activeBtn
+          ? action === "play"
+            ? "#ff4f1f"
+            : "#171716"
+          : isRowHov
+            ? "#e8e7e3"
+            : "rgba(232,231,227,0.7)";
+        g.fillRect(b.x, by, b.w, bh);
+        g.strokeStyle = activeBtn
+          ? action === "play"
+            ? "#b83714"
+            : "#171716"
+          : isRowHov
+            ? "#171716"
+            : "rgba(23,23,22,0.2)";
+        g.lineWidth = 2;
+        g.strokeRect(b.x + 1, by + 1, b.w - 2, bh - 2);
+        g.fillStyle = activeBtn
+          ? action === "play"
+            ? "#171716"
+            : "#e8e7e3"
+          : isRowHov
+            ? "#171716"
+            : "rgba(23,23,22,0.6)";
+        g.font = `700 16px ${FONT_STACK}`;
+        g.textAlign = "center";
+        g.fillText(b.label, b.x + b.w / 2, midY + 0.5);
+      };
+
+      drawChip(BTN_PLAY, "play");
+      if (hasNext) drawChip(BTN_NEXT, "next");
+      if (hasAdd) drawChip(BTN_ADD, "add");
+    }
+
+    g.globalAlpha = 1;
   });
   g.restore();
 
@@ -527,10 +869,10 @@ function drawBackCanvas(
   g.font = `600 15px ${FONT_STACK}`;
   g.textAlign = "left";
   g.textBaseline = "middle";
-  g.fillText("VIVARIUM / LINER CARD", 42, 999);
+  g.fillText(editor ? "CLICK TO CHECK · DRAG ONTO SLEEVE TO MOVE" : "VIVARIUM / LINER CARD", 42, 999);
   if (maxScroll > 0) {
     g.textAlign = "right";
-    g.fillText(`SCROLL · ${item.tracks.length} TRACKS`, TEX - 42, 999);
+    g.fillText(`SCROLL · ${listTracks.length} TRACKS`, TEX - 42, 999);
   }
 
   g.strokeStyle = "rgba(23,23,22,0.24)";
@@ -538,7 +880,14 @@ function drawBackCanvas(
   g.strokeRect(1.5, 1.5, TEX - 3, TEX - 3);
 }
 
-function hitBackCanvas(cx: number, cy: number, item: InspectItem, scrollY: number, hasNext: boolean, hasAdd: boolean): BackHit {
+function hitBackCanvas(
+  cx: number,
+  cy: number,
+  item: InspectItem,
+  scrollY: number,
+  hasNext: boolean,
+  hasAdd: boolean
+): BackHit {
   if (cy < LIST_TOP || cy > LIST_BOTTOM) return null;
   const row = Math.floor((cy - LIST_TOP + scrollY) / ROW_H);
   if (row < 0 || row >= item.tracks.length) return null;
@@ -583,7 +932,7 @@ function applyPlayExitChrome(chrome: ChromeRefs, scrimA: number, slideP: number)
   }
   if (chrome.dock.current) {
     chrome.dock.current.style.opacity = "1";
-    chrome.dock.current.style.transform = "translate3d(0, 0, 0)";
+    chrome.dock.current.style.transform = `translate3d(0, 0, 0)`;
   }
   if (chrome.info.current) {
     chrome.info.current.style.opacity = String(fade);
@@ -598,7 +947,9 @@ function applyPlayExitChrome(chrome: ChromeRefs, scrimA: number, slideP: number)
 function syncLight(
   light: THREE.DirectionalLight | null,
   ambient: THREE.AmbientLight | null,
-  x: number, y: number, z: number,
+  x: number,
+  y: number,
+  z: number,
   queueBlend = 0,
   source?: InspectOrigin["light"],
   sourceMix = 0
@@ -642,13 +993,47 @@ function InspectScene(p: {
   onEnterComplete: () => void;
   onExitComplete: () => void;
   onPlayExitComplete: (trackIdx: number) => void;
+  editingAlbum: boolean;
+  editorTracks: InspectItem["tracks"];
+  editorSelected: Set<string>;
+  editorMoved: Set<string>;
+  editorScrollRef: React.MutableRefObject<number>;
+  editorScrollTick: number;
+  wheelSlots: WindowSlot[];
+  focusIdx: number;
+  wheelGoalRef: React.MutableRefObject<number>;
+  onToggleTrack: (key: string) => void;
+  onSelectFocus: (idx: number) => void;
+  onHoverSlotChange: (idx: number | null) => void;
+  onStartDragTracks: (key: string, clientX: number, clientY: number) => void;
 }) {
-  const { item, phase, openSeq, chrome, controlRef, scrollRef, scrollTick, keepSourceHiddenRef } = p;
+  const {
+    item,
+    phase,
+    openSeq,
+    chrome,
+    controlRef,
+    scrollRef,
+    scrollTick,
+    keepSourceHiddenRef,
+    editingAlbum,
+    editorTracks,
+    editorSelected,
+    editorMoved,
+    editorScrollRef,
+    editorScrollTick,
+    wheelSlots,
+    focusIdx,
+    wheelGoalRef,
+  } = p;
   const { camera, size, scene, gl, invalidate } = useThree();
   const rootRef = useRef<THREE.Group>(null);
   const jacketRef = useRef<THREE.Group>(null);
   const discGroupRef = useRef<THREE.Group>(null);
   const discSpinRef = useRef<THREE.Group>(null);
+  const wheelGroupRef = useRef<THREE.Group>(null);
+  const [slotRefs] = useState<SlotRefMap>(() => new Map());
+  const [hoveredSlot, setHoveredSlot] = useState<number | null>(null);
   const occluderGroupRef = useRef<THREE.Group>(null);
   const occluderMeshRefs = useRef<(THREE.Mesh | null)[]>([]);
   const lightRef = useRef<THREE.DirectionalLight | null>(null);
@@ -656,7 +1041,13 @@ function InspectScene(p: {
   const shadowPlaneRef = useRef<THREE.Mesh>(null);
   const shadowMatRef = useRef<THREE.ShadowMaterial>(null);
   const camCacheRef = useRef<CameraRigCache>({
-    ox: 0, oy: 0, w: 0, h: 0, z: 820, fov: INSPECT_FOV, offsetOn: false,
+    ox: 0,
+    oy: 0,
+    w: 0,
+    h: 0,
+    z: 820,
+    fov: INSPECT_FOV,
+    offsetOn: false,
   });
 
   const pRef = useRef(p);
@@ -673,11 +1064,22 @@ function InspectScene(p: {
   const openSeqRef = useRef(0);
   const sourceHiddenRef = useRef(false);
 
+  const editorAnimRef = useRef({
+    progress: 0,
+    startMs: 0,
+    lastEditing: editingAlbum,
+    fromProgress: 0,
+    startRotY: 0,
+    wheelPos: 0,
+  });
+
   useEffect(() => {
     const light = lightRef.current;
     if (!light) return;
     scene.add(light.target);
-    return () => { scene.remove(light.target); };
+    return () => {
+      scene.remove(light.target);
+    };
   }, [scene]);
 
   const setSourceHidden = useCallback((hidden: boolean) => {
@@ -750,14 +1152,17 @@ function InspectScene(p: {
   const labelTex = useMemo(() => makeTex(labelCanvas), [labelCanvas]);
   const sheenTex = useMemo(() => makeSheenTex(0.55, 0.45), []);
 
-  useEffect(() => () => {
-    frontTex.dispose();
-    backTex.dispose();
-    grooveTex.dispose();
-    labelTex.dispose();
-    sheenTex.dispose();
-    clearTimeout(waitTimerRef.current);
-  }, [frontTex, backTex, grooveTex, labelTex, sheenTex]);
+  useEffect(
+    () => () => {
+      frontTex.dispose();
+      backTex.dispose();
+      grooveTex.dispose();
+      labelTex.dispose();
+      sheenTex.dispose();
+      clearTimeout(waitTimerRef.current);
+    },
+    [frontTex, backTex, grooveTex, labelTex, sheenTex]
+  );
 
   const bandSig = useMemo(
     () => computeBandFracs(item.tracks).map((f) => f.toFixed(4)).join(","),
@@ -765,7 +1170,10 @@ function InspectScene(p: {
   );
 
   useEffect(() => {
-    drawGrooveCanvas(grooveCanvas, bandSig ? bandSig.split(",").map(Number) : [], { bg: "#111110", rim: true });
+    drawGrooveCanvas(grooveCanvas, bandSig ? bandSig.split(",").map(Number) : [], {
+      bg: "#111110",
+      rim: true,
+    });
     grooveTex.needsUpdate = true;
     invalidate();
   }, [grooveCanvas, grooveTex, bandSig, invalidate]);
@@ -804,7 +1212,11 @@ function InspectScene(p: {
         setImg(el);
         drawFrontCanvas(frontCanvas, el, pRef.current.item.title);
         frontTex.needsUpdate = true;
-        drawLabelCanvas(labelCanvas, el, pRef.current.item.title, pRef.current.item.artist, { spindleR: 11, border: true, font: FONT_STACK });
+        drawLabelCanvas(labelCanvas, el, pRef.current.item.title, pRef.current.item.artist, {
+          spindleR: 11,
+          border: true,
+          font: FONT_STACK,
+        });
         labelTex.needsUpdate = true;
       }
       resumeIfWaiting();
@@ -813,7 +1225,9 @@ function InspectScene(p: {
     el.onload = () => done(true);
     el.onerror = () => done(false);
     el.src = url;
-    return () => { dead = true; };
+    return () => {
+      dead = true;
+    };
   }, [item.art, frontCanvas, frontTex, labelCanvas, labelTex, invalidate]);
 
   useEffect(() => {
@@ -823,7 +1237,11 @@ function InspectScene(p: {
   }, [frontCanvas, frontTex, img, item.title, invalidate]);
 
   useEffect(() => {
-    drawLabelCanvas(labelCanvas, img, item.title, item.artist, { spindleR: 11, border: true, font: FONT_STACK });
+    drawLabelCanvas(labelCanvas, img, item.title, item.artist, {
+      spindleR: 11,
+      border: true,
+      font: FONT_STACK,
+    });
     labelTex.needsUpdate = true;
     invalidate();
   }, [labelCanvas, labelTex, img, item.title, item.artist, invalidate]);
@@ -832,14 +1250,46 @@ function InspectScene(p: {
     drawBackCanvas(backCanvas, {
       item,
       fmt: pRef.current.fmt,
-      scrollY: scrollRef.current,
+      scrollY: editingAlbum ? editorScrollRef.current : scrollRef.current,
       hover: hoverBack,
       hasNext: p.hasNext,
       hasAdd: p.hasAdd,
+      editor: editingAlbum
+        ? { tracks: editorTracks, selected: editorSelected, moved: editorMoved }
+        : undefined,
     });
     backTex.needsUpdate = true;
     invalidate();
-  }, [backCanvas, backTex, item, hoverBack, p.hasNext, p.hasAdd, scrollTick, scrollRef, invalidate]);
+  }, [
+    backCanvas,
+    backTex,
+    item,
+    hoverBack,
+    p.hasNext,
+    p.hasAdd,
+    scrollTick,
+    scrollRef,
+    editingAlbum,
+    editorTracks,
+    editorSelected,
+    editorMoved,
+    editorScrollRef,
+    editorScrollTick,
+    invalidate,
+  ]);
+
+  useEffect(() => {
+    const ea = editorAnimRef.current;
+    if (ea.lastEditing !== editingAlbum) {
+      ea.lastEditing = editingAlbum;
+      ea.fromProgress = ea.progress;
+      ea.startMs = performance.now();
+      if (editingAlbum) {
+        ea.startRotY = animRef.current.isBack ? Math.PI : 0;
+        ea.wheelPos = wheelGoalRef.current;
+      }
+    }
+  }, [editingAlbum, wheelGoalRef]);
 
   useLayoutEffect(() => {
     if (openSeq === 0 || openSeqRef.current === openSeq) return;
@@ -853,7 +1303,11 @@ function InspectScene(p: {
 
     drawFrontCanvas(frontCanvas, syncImg, curItem.title);
     frontTex.needsUpdate = true;
-    drawLabelCanvas(labelCanvas, syncImg, curItem.title, curItem.artist, { spindleR: 11, border: true, font: FONT_STACK });
+    drawLabelCanvas(labelCanvas, syncImg, curItem.title, curItem.artist, {
+      spindleR: 11,
+      border: true,
+      font: FONT_STACK,
+    });
     labelTex.needsUpdate = true;
     drawGrooveCanvas(grooveCanvas, computeBandFracs(curItem.tracks), { bg: "#111110", rim: true });
     grooveTex.needsUpdate = true;
@@ -882,12 +1336,28 @@ function InspectScene(p: {
     fl.finishFrames = 0;
     fl.settledAtMs = reduced ? performance.now() : 0;
     fl.from = {
-      x: start.x, y: start.y, z: start.z, scale: start.scale, rotX: start.rotX,
-      rotY: 0, slide: DISC_TUCKED, vpX: start.vpX, vpY: start.vpY, camDistPx: start.camDistPx,
+      x: start.x,
+      y: start.y,
+      z: start.z,
+      scale: start.scale,
+      rotX: start.rotX,
+      rotY: 0,
+      slide: DISC_TUCKED,
+      vpX: start.vpX,
+      vpY: start.vpY,
+      camDistPx: start.camDistPx,
     };
     fl.to = {
-      x: 0, y: REST_Y, z: 0, scale: 1, rotX: 0, rotY: 0, slide: DISC_REST,
-      vpX: size.width / 2, vpY: size.height / 2, camDistPx,
+      x: 0,
+      y: REST_Y,
+      z: 0,
+      scale: 1,
+      rotX: 0,
+      rotY: 0,
+      slide: DISC_REST,
+      vpX: size.width / 2,
+      vpY: size.height / 2,
+      camDistPx,
     };
 
     const a = animRef.current;
@@ -909,8 +1379,17 @@ function InspectScene(p: {
     a.dragging = "none";
     a.isBack = false;
 
+    editorAnimRef.current.progress = 0;
+    editorAnimRef.current.fromProgress = 0;
+    editorAnimRef.current.startMs = 0;
+    editorAnimRef.current.lastEditing = false;
+
     applyCameraRig(
-      cam, size.width, size.height, desiredWorldH, worldPerPx,
+      cam,
+      size.width,
+      size.height,
+      desiredWorldH,
+      worldPerPx,
       reduced ? camDistPx : start.camDistPx,
       reduced ? size.width / 2 : start.vpX,
       reduced ? size.height / 2 : start.vpY,
@@ -926,7 +1405,16 @@ function InspectScene(p: {
     if (discGroupRef.current) discGroupRef.current.position.set(a.slide, a.discY, 0);
     if (discSpinRef.current) discSpinRef.current.rotation.z = 0;
     if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
-    syncLight(lightRef.current, ambientRef.current, a.posX, a.posY, a.posZ, reduced ? 0 : Math.min(1, a.rotX / 1.0), startOrigin?.light, reduced ? 0 : 1);
+    syncLight(
+      lightRef.current,
+      ambientRef.current,
+      a.posX,
+      a.posY,
+      a.posZ,
+      reduced ? 0 : Math.min(1, a.rotX / 1.0),
+      startOrigin?.light,
+      reduced ? 0 : 1
+    );
     if (shadowMatRef.current) shadowMatRef.current.opacity = reduced ? MAX_SHADOW_ALPHA : 0;
 
     if (reduced) {
@@ -962,9 +1450,21 @@ function InspectScene(p: {
     }
     invalidate();
   }, [
-    openSeq, camera, size.width, size.height, chrome,
-    frontCanvas, frontTex, labelCanvas, labelTex, grooveCanvas, grooveTex, backCanvas, backTex,
-    invalidate, setSourceHidden,
+    openSeq,
+    camera,
+    size.width,
+    size.height,
+    chrome,
+    frontCanvas,
+    frontTex,
+    labelCanvas,
+    labelTex,
+    grooveCanvas,
+    grooveTex,
+    backCanvas,
+    backTex,
+    invalidate,
+    setSourceHidden,
   ]);
 
   useEffect(() => {
@@ -981,7 +1481,17 @@ function InspectScene(p: {
     animRef.current.suppressDiscHover = false;
     animRef.current.discY = 0;
     const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
-    applyCameraRig(camera as THREE.PerspectiveCamera, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
+    applyCameraRig(
+      camera as THREE.PerspectiveCamera,
+      size.width,
+      size.height,
+      desiredWorldH,
+      worldPerPx,
+      camDistPx,
+      size.width / 2,
+      size.height / 2,
+      camCacheRef
+    );
     if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
     if (rootRef.current) rootRef.current.visible = false;
     if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
@@ -1003,7 +1513,17 @@ function InspectScene(p: {
         if (prefersReducedMotion() || fl.mode === "waiting") {
           fl.mode = "idle";
           fl.exitFired = true;
-          applyCameraRig(camera as THREE.PerspectiveCamera, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
+          applyCameraRig(
+            camera as THREE.PerspectiveCamera,
+            size.width,
+            size.height,
+            desiredWorldH,
+            worldPerPx,
+            camDistPx,
+            size.width / 2,
+            size.height / 2,
+            camCacheRef
+          );
           if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
           if (rootRef.current) rootRef.current.visible = false;
           if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
@@ -1026,13 +1546,28 @@ function InspectScene(p: {
         fl.exitFired = false;
         fl.finishFrames = 0;
         fl.from = {
-          x: a.posX, y: a.posY, z: a.posZ, scale: a.scale, rotX: a.rotX, rotY: a.rotY,
-          slide: a.slide, vpX: curVpX, vpY: curVpY, camDistPx: curCamDistPx,
+          x: a.posX,
+          y: a.posY,
+          z: a.posZ,
+          scale: a.scale,
+          rotX: a.rotX,
+          rotY: a.rotY,
+          slide: a.slide,
+          vpX: curVpX,
+          vpY: curVpY,
+          camDistPx: curCamDistPx,
         };
         fl.to = {
-          x: target.x, y: target.y, z: target.z, scale: target.scale, rotX: target.rotX,
-          rotY: shortestToFront(a.rotY), slide: DISC_TUCKED,
-          vpX: target.vpX, vpY: target.vpY, camDistPx: target.camDistPx,
+          x: target.x,
+          y: target.y,
+          z: target.z,
+          scale: target.scale,
+          rotX: target.rotX,
+          rotY: shortestToFront(a.rotY),
+          slide: DISC_TUCKED,
+          vpX: target.vpX,
+          vpY: target.vpY,
+          camDistPx: target.camDistPx,
         };
         syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, liveOrigin, worldPerPx);
         invalidate();
@@ -1067,12 +1602,28 @@ function InspectScene(p: {
         fl.exitFired = false;
         fl.playTrackIdx = trackIdx;
         fl.from = {
-          x: a.posX, y: a.posY, z: a.posZ, scale: a.scale, rotX: a.rotX, rotY: a.rotY,
-          slide: a.slide, vpX: curVpX, vpY: curVpY, camDistPx: curCamDistPx,
+          x: a.posX,
+          y: a.posY,
+          z: a.posZ,
+          scale: a.scale,
+          rotX: a.rotX,
+          rotY: a.rotY,
+          slide: a.slide,
+          vpX: curVpX,
+          vpY: curVpY,
+          camDistPx: curCamDistPx,
         };
         fl.to = {
-          x: 0, y: REST_Y, z: 0, scale: 1, rotX: 0, rotY: shortestToFront(a.rotY),
-          slide: DISC_OUT, vpX: size.width / 2, vpY: size.height / 2, camDistPx: curCamDistPx,
+          x: 0,
+          y: REST_Y,
+          z: 0,
+          scale: 1,
+          rotX: 0,
+          rotY: shortestToFront(a.rotY),
+          slide: DISC_OUT,
+          vpX: size.width / 2,
+          vpY: size.height / 2,
+          camDistPx: curCamDistPx,
         };
         if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
         invalidate();
@@ -1178,6 +1729,7 @@ function InspectScene(p: {
     if (!isLiveRef.current) {
       if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
       if (rootRef.current) rootRef.current.visible = false;
+      if (wheelGroupRef.current) wheelGroupRef.current.visible = false;
       return;
     }
 
@@ -1192,6 +1744,7 @@ function InspectScene(p: {
     if (fl.mode === "waiting") {
       if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
       if (rootRef.current) rootRef.current.visible = false;
+      if (wheelGroupRef.current) wheelGroupRef.current.visible = false;
       return;
     }
 
@@ -1205,7 +1758,17 @@ function InspectScene(p: {
         a.scale = target.scale;
         a.rotX = target.rotX;
         a.rotY = shortestToFront(a.rotY);
-        applyCameraRig(cam, size.width, size.height, desiredWorldH, worldPerPx, target.camDistPx, target.vpX, target.vpY, camCacheRef);
+        applyCameraRig(
+          cam,
+          size.width,
+          size.height,
+          desiredWorldH,
+          worldPerPx,
+          target.camDistPx,
+          target.vpX,
+          target.vpY,
+          camCacheRef
+        );
         syncOccluders(occluderGroupRef.current, occluderMeshRefs.current, liveOrigin, worldPerPx);
         if (rootRef.current) {
           rootRef.current.position.set(a.posX, a.posY, a.posZ);
@@ -1213,7 +1776,16 @@ function InspectScene(p: {
         }
         if (jacketRef.current) jacketRef.current.rotation.set(a.rotX, a.rotY, 0);
         if (shadowPlaneRef.current) shadowPlaneRef.current.position.z = a.posZ - 165;
-        syncLight(lightRef.current, ambientRef.current, a.posX, a.posY, a.posZ, target.rotX > 0.15 ? 1 : 0, liveOrigin.light, 1);
+        syncLight(
+          lightRef.current,
+          ambientRef.current,
+          a.posX,
+          a.posY,
+          a.posZ,
+          target.rotX > 0.15 ? 1 : 0,
+          liveOrigin.light,
+          1
+        );
       }
 
       fl.finishFrames += 1;
@@ -1229,9 +1801,20 @@ function InspectScene(p: {
       if (fade >= 1) {
         fl.mode = "idle";
         fl.exitFired = true;
-        applyCameraRig(cam, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
+        applyCameraRig(
+          cam,
+          size.width,
+          size.height,
+          desiredWorldH,
+          worldPerPx,
+          camDistPx,
+          size.width / 2,
+          size.height / 2,
+          camCacheRef
+        );
         if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
         if (rootRef.current) rootRef.current.visible = false;
+        if (wheelGroupRef.current) wheelGroupRef.current.visible = false;
         if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
         applyChrome(chrome, 0, 0, 10);
         pRef.current.onExitComplete();
@@ -1270,6 +1853,7 @@ function InspectScene(p: {
         fl.exitFired = true;
         fl.mode = "idle";
         if (rootRef.current) rootRef.current.visible = false;
+        if (wheelGroupRef.current) wheelGroupRef.current.visible = false;
         if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
         applyChrome(chrome, 0, 0, 10);
         pRef.current.onPlayExitComplete(fl.playTrackIdx);
@@ -1279,12 +1863,28 @@ function InspectScene(p: {
       if (!fl.from) {
         const start = originToPose(liveOrigin, size.width, size.height, worldPerPx, camDistPx);
         fl.from = {
-          x: start.x, y: start.y, z: start.z, scale: start.scale, rotX: start.rotX,
-          rotY: 0, slide: DISC_TUCKED, vpX: start.vpX, vpY: start.vpY, camDistPx: start.camDistPx,
+          x: start.x,
+          y: start.y,
+          z: start.z,
+          scale: start.scale,
+          rotX: start.rotX,
+          rotY: 0,
+          slide: DISC_TUCKED,
+          vpX: start.vpX,
+          vpY: start.vpY,
+          camDistPx: start.camDistPx,
         };
         fl.to = {
-          x: 0, y: REST_Y, z: 0, scale: 1, rotX: 0, rotY: 0, slide: DISC_REST,
-          vpX: size.width / 2, vpY: size.height / 2, camDistPx,
+          x: 0,
+          y: REST_Y,
+          z: 0,
+          scale: 1,
+          rotX: 0,
+          rotY: 0,
+          slide: DISC_REST,
+          vpX: size.width / 2,
+          vpY: size.height / 2,
+          camDistPx,
         };
       }
 
@@ -1334,7 +1934,17 @@ function InspectScene(p: {
       if (t >= 1) {
         fl.mode = "idle";
         fl.settledAtMs = now;
-        applyCameraRig(cam, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
+        applyCameraRig(
+          cam,
+          size.width,
+          size.height,
+          desiredWorldH,
+          worldPerPx,
+          camDistPx,
+          size.width / 2,
+          size.height / 2,
+          camCacheRef
+        );
         if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
         a.posX = 0;
         a.posY = REST_Y;
@@ -1404,37 +2014,101 @@ function InspectScene(p: {
         if (shadowMatRef.current) shadowMatRef.current.opacity = 0;
       }
     } else {
-      applyCameraRig(cam, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
+      applyCameraRig(
+        cam,
+        size.width,
+        size.height,
+        desiredWorldH,
+        worldPerPx,
+        camDistPx,
+        size.width / 2,
+        size.height / 2,
+        camCacheRef
+      );
       if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
+
+      const ea = editorAnimRef.current;
+      const goal = editingAlbum ? 1 : 0;
+      if (ea.startMs === 0 && ea.progress !== goal) {
+        ea.startMs = now;
+        ea.fromProgress = ea.progress;
+      }
+      if (ea.progress !== goal) {
+        const t = Math.min(1, (now - ea.startMs) / EDITOR_FLIP_MS);
+        const eased = editingAlbum ? easeOutQuart(t) : easeInOutCubic(t);
+        ea.progress = ea.fromProgress + (goal - ea.fromProgress) * eased;
+        if (t >= 1) ea.progress = goal;
+      }
+      const ep = ea.progress;
 
       const k = Math.min(1, dt * (a.dragging !== "none" ? 20 : 11));
       const paraRamp = fl.settledAtMs ? Math.min(1, (now - fl.settledAtMs) / 280) : 0;
-      const allowParallax = a.dragging === "none" && !a.isBack;
+      const allowParallax = a.dragging === "none" && !a.isBack && !editingAlbum;
       const paraX = allowParallax ? a.hoverY * 0.032 * paraRamp : 0;
       const paraY = allowParallax ? a.hoverX * 0.038 * paraRamp : 0;
 
       const showHoverPeek =
+        !editingAlbum &&
         a.dragging === "none" &&
         a.discHovered &&
         !a.suppressDiscHover &&
         a.targetSlide <= DISC_SNAP_MID;
-      const goalSlide = showHoverPeek ? DISC_HOVER_PEEK : a.targetSlide;
+      const goalSlide = editingAlbum ? DISC_TUCKED : showHoverPeek ? DISC_HOVER_PEEK : a.targetSlide;
 
-      a.rotY += (a.targetRotY + paraY - a.rotY) * k;
-      a.rotX += (a.targetRotX + paraX - a.rotX) * k;
-      a.slide += (goalSlide - a.slide) * Math.min(1, dt * (a.dragging === "disc" ? 24 : 11));
+      const inspectRotY = a.rotY + (a.targetRotY + paraY - a.rotY) * k;
+      const inspectRotX = a.rotX + (a.targetRotX + paraX - a.rotX) * k;
+      const inspectSlide = a.slide + (goalSlide - a.slide) * Math.min(1, dt * (a.dragging === "disc" ? 24 : 11));
+
+      const shift = Math.max(0, (inspectSlide - DISC_REST) * 0.46);
+      const inspectPosX = -shift * Math.cos(inspectRotY);
+
+      const editorCardX = -size.width * 0.24 * worldPerPx;
+      const editorCardScale = Math.min(1.0, (size.height * 0.52) / J);
+      const editorRotY = ea.startRotY + (Math.PI - ea.startRotY) * ep;
+
+      a.posX = inspectPosX + (editorCardX - inspectPosX) * ep;
+      a.posY = REST_Y + (0 - REST_Y) * ep;
+      a.posZ = 0;
+      a.scale = 1 + (editorCardScale - 1) * ep;
+      a.rotX = inspectRotX * (1 - ep);
+      a.rotY = inspectRotY * (1 - ep) + editorRotY * ep;
+      a.slide = inspectSlide;
       a.discY = 0;
-
-      const shift = Math.max(0, (a.slide - DISC_REST) * 0.46);
-      const targetPosX = -shift * Math.cos(a.rotY);
-
-      a.posX += (targetPosX - a.posX) * Math.min(1, dt * 11);
-      a.posY += (REST_Y - a.posY) * Math.min(1, dt * 11);
-      a.posZ += (0 - a.posZ) * Math.min(1, dt * 11);
-      a.scale += (1 - a.scale) * Math.min(1, dt * 11);
 
       a.discSpinVel *= Math.pow(0.08, dt);
       a.discAngle += a.discSpinVel * dt;
+
+      if (wheelGroupRef.current) {
+        wheelGroupRef.current.visible = ep > 0.01;
+        const wheelX = size.width * 0.22 * worldPerPx;
+        const wheelOffX = size.width * 0.34 * worldPerPx;
+        wheelGroupRef.current.position.set(wheelX + (1 - ep) * wheelOffX, 0, 0);
+
+        const dPos = wheelGoalRef.current - ea.wheelPos;
+        ea.wheelPos = Math.abs(dPos) > 0.001 ? ea.wheelPos + dPos * (1 - Math.exp(-dt * 14)) : wheelGoalRef.current;
+
+        for (let i = 0; i < wheelSlots.length; i++) {
+          const { index: slotIdx } = wheelSlots[i];
+          const grp = slotRefs.get(slotIdx);
+          if (!grp) continue;
+          const offset = slotIdx - ea.wheelPos;
+          const abs = Math.abs(offset);
+          const visible = abs <= 3.2;
+          grp.visible = visible;
+          if (!visible) continue;
+
+          const x = -Math.pow(abs, 1.35) * 18;
+          const y = -offset * SLOT_SPACING;
+          const isFocus = slotIdx === focusIdx;
+          const isHov = slotIdx === hoveredSlot;
+          const z = isFocus ? 42 : isHov ? 20 : -abs * 32;
+          const s = isFocus ? 1.08 : isHov ? 1.0 : Math.max(0.76, 1 - abs * 0.09);
+
+          grp.position.set(x, y, z);
+          grp.rotation.set(offset * 0.06, -0.06, 0);
+          grp.scale.setScalar(s);
+        }
+      }
     }
 
     if (rootRef.current) {
@@ -1462,7 +2136,17 @@ function InspectScene(p: {
     fl.mode = "idle";
     fl.settledAtMs = performance.now();
     const { desiredWorldH, worldPerPx, camDistPx } = cameraMetrics(size.width, size.height, INSPECT_FOV);
-    applyCameraRig(camera as THREE.PerspectiveCamera, size.width, size.height, desiredWorldH, worldPerPx, camDistPx, size.width / 2, size.height / 2, camCacheRef);
+    applyCameraRig(
+      camera as THREE.PerspectiveCamera,
+      size.width,
+      size.height,
+      desiredWorldH,
+      worldPerPx,
+      camDistPx,
+      size.width / 2,
+      size.height / 2,
+      camCacheRef
+    );
     if (occluderGroupRef.current) occluderGroupRef.current.visible = false;
     animRef.current.posZ = 0;
     applyChrome(chrome, 1, 1, 0);
@@ -1472,7 +2156,14 @@ function InspectScene(p: {
 
   const beginDrag = (e: ThreeEvent<PointerEvent>, mode: "jacket" | "disc", backCandidate: BackHit = null) => {
     const fl = flightRef.current;
-    if (fl.mode === "exit" || fl.mode === "play-exit" || fl.mode === "finishing" || fl.mode === "waiting" || !isLiveRef.current) return;
+    if (
+      fl.mode === "exit" ||
+      fl.mode === "play-exit" ||
+      fl.mode === "finishing" ||
+      fl.mode === "waiting" ||
+      !isLiveRef.current
+    )
+      return;
     e.stopPropagation();
     settleEnterIfDragging();
     const a = animRef.current;
@@ -1495,7 +2186,7 @@ function InspectScene(p: {
 
   const handleBackMove = (e: ThreeEvent<PointerEvent>) => {
     e.stopPropagation();
-    if (animRef.current.dragging !== "none" || flightRef.current.mode !== "idle" || !e.uv) return;
+    if (editingAlbum || animRef.current.dragging !== "none" || flightRef.current.mode !== "idle" || !e.uv) return;
     const hit = hitBackCanvas(
       e.uv.x * TEX,
       (1 - e.uv.y) * TEX,
@@ -1506,6 +2197,17 @@ function InspectScene(p: {
     );
     setHoverBack((prev) => (prev?.row === hit?.row && prev?.action === hit?.action ? prev : hit));
     pRef.current.onCursorChange(hit ? "pointer" : "grab");
+  };
+
+  const handleEditorPointerDown = (e: ThreeEvent<PointerEvent>) => {
+    if (!editingAlbum || e.button !== 0 || !e.uv) return;
+    const py = (1 - e.uv.y) * TEX;
+    if (py < LIST_TOP || py > LIST_BOTTOM) return;
+    const idx = Math.floor((py - LIST_TOP + editorScrollRef.current) / ROW_H);
+    const tr = editorTracks[idx];
+    if (!tr) return;
+    e.stopPropagation();
+    pRef.current.onStartDragTracks(tr.key, e.clientX, e.clientY);
   };
 
   const edgeColor = "#bcbab4";
@@ -1541,7 +2243,9 @@ function InspectScene(p: {
         {OCCLUDER_INDICES.map((i) => (
           <mesh
             key={i}
-            ref={(el) => { occluderMeshRefs.current[i] = el; }}
+            ref={(el) => {
+              occluderMeshRefs.current[i] = el;
+            }}
             visible={false}
             renderOrder={-1}
             raycast={NO_RAYCAST}
@@ -1557,8 +2261,11 @@ function InspectScene(p: {
           <group
             ref={discGroupRef}
             position={[DISC_TUCKED, 0, 0]}
-            onPointerDown={(e) => beginDrag(e, "disc")}
+            onPointerDown={(e) => {
+              if (!editingAlbum) beginDrag(e, "disc");
+            }}
             onPointerOver={(e) => {
+              if (editingAlbum) return;
               e.stopPropagation();
               const fl = flightRef.current;
               if (fl.mode === "exit" || fl.mode === "play-exit" || fl.mode === "finishing") return;
@@ -1599,8 +2306,11 @@ function InspectScene(p: {
             position={[0, 0, (CAVITY + CARD_T) / 2]}
             castShadow
             receiveShadow
-            onPointerDown={(e) => beginDrag(e, "jacket")}
+            onPointerDown={(e) => {
+              if (!editingAlbum) beginDrag(e, "jacket");
+            }}
             onPointerOver={(e) => {
+              if (editingAlbum) return;
               e.stopPropagation();
               if (animRef.current.dragging === "none") pRef.current.onCursorChange("grab");
             }}
@@ -1611,7 +2321,14 @@ function InspectScene(p: {
             <boxGeometry args={[J, J, CARD_T]} />
             <BoxMaterials
               roughness={0.88}
-              faces={[edgeColor, edgeColor, edgeColor, edgeColor, { color: "#d6d5d0", roughness: 0.85 }, { color: innerColor, roughness: 0.96 }]}
+              faces={[
+                edgeColor,
+                edgeColor,
+                edgeColor,
+                edgeColor,
+                { color: "#d6d5d0", roughness: 0.85 },
+                { color: innerColor, roughness: 0.96 },
+              ]}
             />
           </mesh>
           <mesh position={[0, 0, (CAVITY + CARD_T) / 2 + CARD_T / 2 + 0.08]} receiveShadow raycast={NO_RAYCAST}>
@@ -1623,12 +2340,21 @@ function InspectScene(p: {
             position={[0, 0, -(CAVITY + CARD_T) / 2]}
             castShadow
             receiveShadow
-            onPointerDown={(e) => beginDrag(e, "jacket")}
+            onPointerDown={(e) => {
+              if (!editingAlbum) beginDrag(e, "jacket");
+            }}
           >
             <boxGeometry args={[J, J, CARD_T]} />
             <BoxMaterials
               roughness={0.88}
-              faces={[edgeColor, edgeColor, edgeColor, edgeColor, { color: innerColor, roughness: 0.96 }, { color: "#ecebe6", roughness: 0.88 }]}
+              faces={[
+                edgeColor,
+                edgeColor,
+                edgeColor,
+                edgeColor,
+                { color: innerColor, roughness: 0.96 },
+                { color: "#ecebe6", roughness: 0.88 },
+              ]}
             />
           </mesh>
           <mesh
@@ -1641,8 +2367,19 @@ function InspectScene(p: {
               if (animRef.current.dragging === "none") pRef.current.onCursorChange("default");
             }}
             onPointerDown={(e) => {
+              if (editingAlbum) {
+                handleEditorPointerDown(e);
+                return;
+              }
               const hit = e.uv
-                ? hitBackCanvas(e.uv.x * TEX, (1 - e.uv.y) * TEX, pRef.current.item, scrollRef.current, pRef.current.hasNext, pRef.current.hasAdd)
+                ? hitBackCanvas(
+                    e.uv.x * TEX,
+                    (1 - e.uv.y) * TEX,
+                    pRef.current.item,
+                    scrollRef.current,
+                    pRef.current.hasNext,
+                    pRef.current.hasAdd
+                  )
                 : null;
               beginDrag(e, "jacket", hit);
             }}
@@ -1665,18 +2402,61 @@ function InspectScene(p: {
           </mesh>
         </group>
       </group>
+
+      <group ref={wheelGroupRef} visible={false}>
+        {wheelSlots.map(({ slot, index: slotIdx }) => (
+          <group
+            key={`${slotIdx}:${slot.album}`}
+            ref={(el) => {
+              if (el) slotRefs.set(slotIdx, el);
+              else slotRefs.delete(slotIdx);
+            }}
+          >
+            <WheelSleeve3D
+              slot={slot}
+              index={slotIdx}
+              focused={slotIdx === focusIdx}
+              hovered={slotIdx === hoveredSlot}
+              grooveTex={grooveTex}
+              sheenTex={sheenTex}
+              onFocus={(idx) => {
+                pRef.current.onSelectFocus(idx);
+                wheelGoalRef.current = idx;
+              }}
+              onHover={(idx) => {
+                setHoveredSlot(idx);
+                pRef.current.onHoverSlotChange(idx);
+              }}
+            />
+          </group>
+        ))}
+      </group>
     </>
   );
 }
 
 export default function Inspect(p: Props) {
-  const { item, origin, getOrigin, onSourceHidden, fmt } = p;
+  const { item, origin, getOrigin, onSourceHidden, fmt, existingAlbums = [] } = p;
 
   const [displayItem, setDisplayItem] = useState<InspectItem | null>(item);
   const [phase, setPhase] = useState<InspectPhase>(item ? "enter" : "closed");
   const [openSeq, setOpenSeq] = useState(0);
   const [cursor, setCursor] = useState("default");
   const [scrollTick, setScrollTick] = useState(0);
+
+  const [editingAlbum, setEditingAlbum] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [moved, setMoved] = useState<Set<string>>(() => new Set());
+  const [query, setQuery] = useState("");
+  const [focusIdx, setFocusIdx] = useState(0);
+  const [lock, setLock] = useState(true);
+  const [editorScrollTick, setEditorScrollTick] = useState(0);
+  const [drag, setDrag] = useState<{ keys: string[]; x: number; y: number } | null>(null);
+
+  const editorScrollRef = useRef(0);
+  const wheelGoalRef = useRef(0);
+  const hoverSlotRef = useRef<number | null>(null);
+  const busyRef = useRef(false);
 
   const pRef = useRef(p);
   pRef.current = p;
@@ -1697,18 +2477,31 @@ export default function Inspect(p: Props) {
   const lastDragEndRef = useRef(0);
   const closingRef = useRef(false);
   const keepSourceHiddenRef = useRef(false);
-  const prevOpenKeyRef = useRef<string | null>(null);
+  const prevOpenRef = useRef<{ source: string; keys: Set<string> } | null>(null);
   const controlRef = useRef<ControlRef>({ tuckAndExit: () => {}, playAndExit: () => {} });
 
-  const handleSideChange = useCallback((isBack: boolean) => { isBackRef.current = isBack; }, []);
-  const itemKey = item ? `${item.source}:${item.title}:${item.tracks[0]?.id ?? ""}` : null;
+  const handleSideChange = useCallback((isBack: boolean) => {
+    isBackRef.current = isBack;
+  }, []);
 
   useLayoutEffect(() => {
-    if (item && itemKey) {
-      const isNewOpen = prevOpenKeyRef.current !== itemKey || closingRef.current;
-      prevOpenKeyRef.current = itemKey;
+    if (item) {
+      const prev = prevOpenRef.current;
+      const isNewOpen =
+        closingRef.current ||
+        !prev ||
+        prev.source !== item.source ||
+        !item.tracks.some((t) => prev.keys.has(t.key));
+      prevOpenRef.current = { source: item.source, keys: new Set(item.tracks.map((t) => t.key)) };
       setDisplayItem(item);
       if (isNewOpen) {
+        setEditingAlbum(false);
+        setSelected(new Set());
+        setMoved(new Set());
+        setQuery("");
+        setFocusIdx(0);
+        wheelGoalRef.current = 0;
+        editorScrollRef.current = 0;
         closingRef.current = false;
         keepSourceHiddenRef.current = false;
         scrollRef.current = 0;
@@ -1716,18 +2509,136 @@ export default function Inspect(p: Props) {
         setPhase("enter");
         setOpenSeq((s) => s + 1);
         pRef.current.onPhaseChange?.("enter");
+      } else {
+        const max = Math.max(0, item.tracks.length * ROW_H - LIST_VIEW_H);
+        if (scrollRef.current > max) {
+          scrollRef.current = max;
+          setScrollTick((t) => t + 1);
+        }
       }
       return;
     }
 
     if (!closingRef.current) {
-      prevOpenKeyRef.current = null;
+      prevOpenRef.current = null;
       setDisplayItem(null);
+      setEditingAlbum(false);
       setPhase("closed");
       if (!keepSourceHiddenRef.current) pRef.current.onSourceHidden?.(false);
       pRef.current.onPhaseChange?.("closed");
     }
-  }, [item, itemKey]);
+  }, [item]);
+
+  const activeItem = displayItem ?? EMPTY_ITEM;
+
+  const slots = useMemo<Slot[]>(() => {
+    const map = new Map<string, Slot>();
+    for (const a of existingAlbums) {
+      const id = norm(a.album);
+      if (!id) continue;
+      if (activeItem.kind === "release" && id === norm(activeItem.title)) continue;
+      if (!map.has(id)) map.set(id, { album: a.album, sub: a.artist, art: a.art });
+    }
+    const q = norm(query);
+    const list = [...map.values()]
+      .filter((s) => !q || norm(s.album).includes(q) || norm(s.sub).includes(q))
+      .sort((a, b) => a.album.localeCompare(b.album));
+    if (q && !map.has(q) && query.trim() !== activeItem.title) {
+      list.push({ album: query.trim(), sub: "New album", isNew: true });
+    }
+    return list;
+  }, [existingAlbums, activeItem.kind, activeItem.title, query]);
+
+  const editorTracks = useMemo(
+    () => activeItem.tracks.filter((t) => !moved.has(t.key)),
+    [activeItem.tracks, moved]
+  );
+  const picked = useMemo(
+    () => editorTracks.filter((t) => selected.has(t.key)).map((t) => t.key),
+    [editorTracks, selected]
+  );
+  const clampedFocus = Math.max(0, Math.min(Math.max(0, slots.length - 1), focusIdx));
+  const currentSlot = slots[clampedFocus];
+
+  const wheelSlots = useMemo<WindowSlot[]>(() => {
+    if (!slots.length) return [];
+    const start = Math.max(0, clampedFocus - WHEEL_WINDOW);
+    const end = Math.min(slots.length, clampedFocus + WHEEL_WINDOW + 1);
+    const out: WindowSlot[] = [];
+    for (let i = start; i < end; i++) out.push({ slot: slots[i], index: i });
+    return out;
+  }, [slots, clampedFocus]);
+
+  const setWheelGoal = useCallback(
+    (next: number) => {
+      const max = Math.max(0, slots.length - 1);
+      const clamped = Math.max(0, Math.min(max, next));
+      wheelGoalRef.current = clamped;
+      setFocusIdx(Math.round(clamped));
+    },
+    [slots.length]
+  );
+
+  const toggleTrack = useCallback((key: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  }, []);
+
+  const moveTracks = useCallback(
+    async (album: string | null, keys: string[]) => {
+      if (busyRef.current || !keys.length || !pRef.current.onSaveAlbum) return;
+      busyRef.current = true;
+      try {
+        await pRef.current.onSaveAlbum(album, lock, keys);
+        setMoved((prev) => new Set([...prev, ...keys]));
+        setSelected((prev) => {
+          const next = new Set(prev);
+          keys.forEach((k) => next.delete(k));
+          return next;
+        });
+      } finally {
+        busyRef.current = false;
+      }
+    },
+    [lock]
+  );
+
+  const startDragTracks = useCallback(
+    (key: string, x0: number, y0: number) => {
+      const keys = selected.has(key) && picked.length ? picked : [key];
+      let active = false;
+
+      const onMove = (ev: PointerEvent) => {
+        if (!active && Math.hypot(ev.clientX - x0, ev.clientY - y0) > 8) active = true;
+        if (!active) return;
+        setDrag({ keys, x: ev.clientX, y: ev.clientY });
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        setDrag(null);
+        if (ev.type === "pointercancel") return;
+        if (!active) {
+          toggleTrack(key);
+          return;
+        }
+        lastDragEndRef.current = performance.now();
+        const hovered = hoverSlotRef.current;
+        const target = hovered !== null ? slots[hovered] : currentSlot;
+        if (target) void moveTracks(target.album, keys);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [currentSlot, moveTracks, picked, selected, slots, toggleTrack]
+  );
 
   const handleEnterComplete = useCallback(() => {
     setPhase((cur) => {
@@ -1742,8 +2653,9 @@ export default function Inspect(p: Props) {
   const handleExitComplete = useCallback(() => {
     closingRef.current = false;
     keepSourceHiddenRef.current = false;
-    prevOpenKeyRef.current = null;
+    prevOpenRef.current = null;
     setDisplayItem(null);
+    setEditingAlbum(false);
     setPhase("closed");
     pRef.current.onSourceHidden?.(false);
     pRef.current.onPhaseChange?.("closed");
@@ -1753,8 +2665,9 @@ export default function Inspect(p: Props) {
   const handlePlayExitComplete = useCallback(() => {
     closingRef.current = false;
     keepSourceHiddenRef.current = true;
-    prevOpenKeyRef.current = null;
+    prevOpenRef.current = null;
     setDisplayItem(null);
+    setEditingAlbum(false);
     setPhase("closed");
     pRef.current.onPhaseChange?.("closed");
   }, []);
@@ -1768,37 +2681,67 @@ export default function Inspect(p: Props) {
     controlRef.current.tuckAndExit();
   }, [phase]);
 
-  const triggerPlay = useCallback((trackIdx = 0) => {
-    if (closingRef.current || phase === "closed") return;
-    closingRef.current = true;
-    keepSourceHiddenRef.current = true;
-    setPhase("exit");
-    pRef.current.onPhaseChange?.("exit");
-    pRef.current.onPlay(trackIdx);
-    controlRef.current.playAndExit(trackIdx);
-  }, [phase]);
+  const triggerPlay = useCallback(
+    (trackIdx = 0) => {
+      if (closingRef.current || phase === "closed") return;
+      closingRef.current = true;
+      keepSourceHiddenRef.current = true;
+      setPhase("exit");
+      pRef.current.onPhaseChange?.("exit");
+      pRef.current.onPlay(trackIdx);
+      controlRef.current.playAndExit(trackIdx);
+    },
+    [phase]
+  );
 
   useEffect(() => {
     if (phase === "closed") return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        if (editingAlbum) {
+          setEditingAlbum(false);
+          return;
+        }
         triggerClose();
+      } else if (editingAlbum && e.key === "ArrowDown") {
+        e.preventDefault();
+        setWheelGoal(Math.round(wheelGoalRef.current) + 1);
+      } else if (editingAlbum && e.key === "ArrowUp") {
+        e.preventDefault();
+        setWheelGoal(Math.round(wheelGoalRef.current) - 1);
+      } else if (editingAlbum && e.key === "Enter" && currentSlot && picked.length) {
+        e.preventDefault();
+        void moveTracks(currentSlot.album, picked);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [phase, triggerClose]);
+  }, [phase, editingAlbum, triggerClose, setWheelGoal, currentSlot, picked, moveTracks]);
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el || !displayItem || phase === "closed") return;
-    const maxScroll = Math.max(0, displayItem.tracks.length * ROW_H - LIST_VIEW_H);
     const onWheel = (e: WheelEvent) => {
+      const deltaY = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY;
+      if (editingAlbum) {
+        if (e.clientX > window.innerWidth * 0.45 || editorTracks.length <= 6) {
+          e.preventDefault();
+          setWheelGoal(wheelGoalRef.current + deltaY / 160);
+          return;
+        }
+        const maxScroll = Math.max(0, editorTracks.length * ROW_H - LIST_VIEW_H);
+        if (maxScroll > 0) {
+          e.preventDefault();
+          editorScrollRef.current = Math.max(0, Math.min(maxScroll, editorScrollRef.current + deltaY * 1.2));
+          setEditorScrollTick((t) => t + 1);
+        }
+        return;
+      }
+      const maxScroll = Math.max(0, displayItem.tracks.length * ROW_H - LIST_VIEW_H);
       if (!isBackRef.current || maxScroll <= 0) return;
       e.preventDefault();
-      const delta = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY;
-      const next = Math.max(0, Math.min(maxScroll, scrollRef.current + delta * 1.4));
+      const next = Math.max(0, Math.min(maxScroll, scrollRef.current + deltaY * 1.4));
       if (next !== scrollRef.current) {
         scrollRef.current = next;
         setScrollTick((t) => t + 1);
@@ -1806,9 +2749,8 @@ export default function Inspect(p: Props) {
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [displayItem, phase]);
+  }, [displayItem, phase, editingAlbum, editorTracks.length, setWheelGoal]);
 
-  const activeItem = displayItem ?? EMPTY_ITEM;
   const isLive = phase !== "closed";
   const overlayClass =
     "insp-overlay" +
@@ -1818,7 +2760,9 @@ export default function Inspect(p: Props) {
     activeItem.artist || "Unknown artist",
     activeItem.kind === "single" ? "CUT" : `${activeItem.tracks.length} track${activeItem.tracks.length === 1 ? "" : "s"}`,
     activeItem.duration ? fmt(activeItem.duration) : "",
-  ].filter(Boolean).join(" · ");
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <div
@@ -1833,7 +2777,7 @@ export default function Inspect(p: Props) {
         <div className="insp-frame" />
       </div>
 
-      <div ref={topRef} className="insp-top">
+      <div ref={topRef} className="insp-top" style={editingAlbum ? { visibility: "hidden" } : undefined}>
         <button className="insp-close" onClick={triggerClose}>
           <kbd>ESC</kbd>
           <span>Close</span>
@@ -1849,9 +2793,10 @@ export default function Inspect(p: Props) {
           gl={{ alpha: true, antialias: true, powerPreference: "high-performance" }}
           camera={{ fov: INSPECT_FOV, position: [0, 0, 820], near: 10, far: 4000 }}
           onPointerMissed={() => {
-            if (!isLive || phase === "exit") return;
+            if (!isLive || phase === "exit" || drag) return;
             if (performance.now() - lastDragEndRef.current < 180) return;
-            triggerClose();
+            if (editingAlbum) setEditingAlbum(false);
+            else triggerClose();
           }}
         >
           <InspectScene
@@ -1878,33 +2823,149 @@ export default function Inspect(p: Props) {
             onEnterComplete={handleEnterComplete}
             onExitComplete={handleExitComplete}
             onPlayExitComplete={handlePlayExitComplete}
+            editingAlbum={editingAlbum}
+            editorTracks={editorTracks}
+            editorSelected={selected}
+            editorMoved={moved}
+            editorScrollRef={editorScrollRef}
+            editorScrollTick={editorScrollTick}
+            wheelSlots={wheelSlots}
+            focusIdx={clampedFocus}
+            wheelGoalRef={wheelGoalRef}
+            onToggleTrack={toggleTrack}
+            onSelectFocus={setWheelGoal}
+            onHoverSlotChange={(idx) => {
+              hoverSlotRef.current = idx;
+            }}
+            onStartDragTracks={startDragTracks}
           />
         </Canvas>
       </div>
 
-      <div ref={dockRef} className="insp-dock">
-        <div ref={infoRef} className="insp-info">
-          <p className="insp-title">{activeItem.title}</p>
-          <p className="insp-sub">{metaLine}</p>
-        </div>
+      {editingAlbum && displayItem && p.onSaveAlbum ? (
+        <div className="ae open" style={{ background: "transparent", pointerEvents: "none" }}>
+          <div className="ae-hud-top">
+            <div className="ae-heading">
+              <span className="ae-tag">ALBUM EDITOR</span>
+              <strong>{displayItem.title}</strong>
+            </div>
+            <div className="ae-search-wrap">
+              <input
+                type="search"
+                className="ae-search"
+                value={query}
+                placeholder="Search or create album..."
+                aria-label="Search or create album"
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  wheelGoalRef.current = 0;
+                  setFocusIdx(0);
+                }}
+              />
+              <Button onClick={() => setEditingAlbum(false)}>Done</Button>
+            </div>
+          </div>
 
-        <div ref={barRef} className="insp-bar">
-          <button className="insp-btn insp-btn-play" onClick={() => triggerPlay(0)}>Play</button>
+          <div className="ae-hud-bottom">
+            <div className="ae-sel-actions">
+              <Button
+                onClick={() =>
+                  setSelected(
+                    picked.length === editorTracks.length
+                      ? new Set()
+                      : new Set(editorTracks.map((t) => t.key))
+                  )
+                }
+              >
+                {picked.length && picked.length === editorTracks.length ? "Clear" : "Select all"}
+              </Button>
+              {displayItem.kind === "release" && (
+                <Button disabled={!picked.length} onClick={() => void moveTracks(null, picked)}>
+                  Take off album
+                </Button>
+              )}
+              <label className={"ae-lock" + (lock ? " on" : "")}>
+                <input type="checkbox" checked={lock} onChange={(e) => setLock(e.target.checked)} />
+                Lock song
+              </label>
+            </div>
 
-          {activeItem.source === "library" && activeItem.inQueue && (
-            <span className="insp-status"><i />In queue</span>
-          )}
-          {activeItem.source === "library" && !activeItem.inQueue && p.onPlayNext && (
-            <button className="insp-btn" onClick={() => pRef.current.onPlayNext?.()}>Play next</button>
-          )}
-          {activeItem.source === "library" && !activeItem.inQueue && p.onAddQueue && (
-            <button className="insp-btn" onClick={() => pRef.current.onAddQueue?.()}>+ Queue</button>
-          )}
-          {activeItem.source === "queue" && !activeItem.isCurrent && p.onRemove && (
-            <button className="insp-btn insp-btn-danger" onClick={() => pRef.current.onRemove?.()}>Remove</button>
+            <div className="ae-target-bar">
+              <Button
+                variant="go"
+                disabled={!currentSlot || !picked.length}
+                onClick={() => currentSlot && void moveTracks(currentSlot.album, picked)}
+              >
+                {picked.length ? `Move ${picked.length}` : "Select tracks"}
+              </Button>
+            </div>
+          </div>
+
+          {drag && (
+            <div className="ae-ghost" style={{ left: drag.x, top: drag.y } as CSSProperties}>
+              <i />
+              <span>
+                {drag.keys.length === 1
+                  ? displayItem.tracks.find((t) => t.key === drag.keys[0])?.title
+                  : `${drag.keys.length} songs`}
+              </span>
+            </div>
           )}
         </div>
-      </div>
+      ) : (
+        <div ref={dockRef} className="insp-dock">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 16, width: "100%" }}>
+            <div ref={infoRef} className="insp-info">
+              <p className="insp-title">{activeItem.title}</p>
+              <p className="insp-sub">{metaLine}</p>
+            </div>
+
+            <div ref={barRef} className="insp-bar">
+              <button className="insp-btn insp-btn-play" onClick={() => triggerPlay(0)}>
+                Play
+              </button>
+
+              {activeItem.source === "library" && p.onSaveAlbum && (
+                <button
+                  className="insp-btn"
+                  onClick={() => {
+                    setSelected(new Set());
+                    setMoved(new Set());
+                    setQuery("");
+                    setFocusIdx(0);
+                    wheelGoalRef.current = 0;
+                    editorScrollRef.current = 0;
+                    setEditingAlbum(true);
+                  }}
+                >
+                  Move songs
+                </button>
+              )}
+              {activeItem.source === "library" && activeItem.inQueue && (
+                <span className="insp-status">
+                  <i />
+                  In queue
+                </span>
+              )}
+              {activeItem.source === "library" && !activeItem.inQueue && p.onPlayNext && (
+                <button className="insp-btn" onClick={() => pRef.current.onPlayNext?.()}>
+                  Play next
+                </button>
+              )}
+              {activeItem.source === "library" && !activeItem.inQueue && p.onAddQueue && (
+                <button className="insp-btn" onClick={() => pRef.current.onAddQueue?.()}>
+                  + Queue
+                </button>
+              )}
+              {activeItem.source === "queue" && !activeItem.isCurrent && p.onRemove && (
+                <button className="insp-btn insp-btn-danger" onClick={() => pRef.current.onRemove?.()}>
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

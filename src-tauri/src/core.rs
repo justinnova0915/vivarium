@@ -33,6 +33,8 @@ pub struct TrackInfo {
     pub release_group: Option<String>,
     #[serde(default)]
     pub resolver_version: u32,
+    #[serde(default)]
+    pub album_locked: bool,
     pub art: Option<String>,
     pub bad_art: bool,
     pub duration: f64,
@@ -167,6 +169,7 @@ fn read_track(p: &Path, cache: &Path) -> TrackInfo {
         tag_album: None,
         release_group: None,
         resolver_version: 0,
+        album_locked: false,
         art: None,
         bad_art: false,
         duration: 0.0,

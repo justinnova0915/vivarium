@@ -9,6 +9,7 @@ export type RawTrack = {
   title: string | null;
   artist: string | null;
   album: string | null;
+  album_locked?: boolean;
   art: string | null;
   bad_art: boolean;
   duration: number;
@@ -83,4 +84,8 @@ export const audioAnalysis = async (): Promise<AudioAnalysis> => {
 
 export function resolveDiscography() {
   return invoke<RawTrack[]>("resolve_discography");
+}
+
+export function setTrackAlbum(path: string, album: string | null, lock = true) {
+  return invoke<RawTrack[]>("set_track_album", { path, album, lock });
 }

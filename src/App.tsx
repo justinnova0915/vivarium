@@ -11,7 +11,7 @@ import NewLibrary from "./library/Library";
 import type { LibraryRelease } from "./library/types";
 import "./library/Library.css";
 import Inspect from "./inspect/Inspect";
-import type { InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./inspect/Inspect";
+import type { AlbumOption, InspectItem, InspectOrigin, InspectPhase, InspectTrack } from "./inspect/Inspect";
 import { Flap, FLAP_MAX } from "./components/Flap";
 import { FlyingDisc } from "./components/FlyingDisc";
 import type { Transfer } from "./components/FlyingDisc";
@@ -40,6 +40,7 @@ import {
   loadLibrary,
   pickFolder,
   resolveDiscography,
+  setTrackAlbum,
 } from "./lib/tauri";
 import type { AudioAnalysis, RawTrack } from "./lib/tauri";
 import Lyrics from "./hud/Lyrics";
@@ -369,7 +370,7 @@ export default function App() {
       .catch(() => {});
   }, [runDiscographyResolve]);
 
-useEffect(() => {
+  useEffect(() => {
     let dead = false;
     let unChanged: (() => void) | undefined;
     let unDiscog: (() => void) | undefined;
@@ -776,6 +777,24 @@ useEffect(() => {
     return [...m].map(([name, tracks]) => ({ name, tracks }));
   }, [lib]);
 
+  const existingAlbums = useMemo<AlbumOption[]>(() => {
+    const seen = new Set<string>();
+    const out: AlbumOption[] = [];
+    for (const a of albums) {
+      const key = a.name.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const first = a.tracks[0];
+      const artKey = a.tracks.find((t) => arts[t.key])?.key ?? first?.key;
+      out.push({
+        album: a.name,
+        artist: first ? info(first).artist : "",
+        art: artKey ? arts[artKey] ?? null : null,
+      });
+    }
+    return out;
+  }, [albums, arts]);
+
   const libraryReleases = useMemo<LibraryRelease[]>(() => {
     return albums.map((a) => {
       const first = a.tracks[0];
@@ -1107,6 +1126,30 @@ useEffect(() => {
       inQueue: true,
     };
   }, [inspected, inspectedAlbum, inspectedQueueItem, inspectedQueueIdx, queue, idx, safeTrackIdx, curItem?.id, arts, meta]);
+
+  const handleInspectSaveAlbum = async (album: string | null, lock: boolean) => {
+    if (!inspectedAlbum || !inspectedAlbum.tracks.length) return;
+    let updatedRaw: RawTrack[] | null = null;
+    for (const tr of inspectedAlbum.tracks) {
+      updatedRaw = await setTrackAlbum(tr.path, album, lock);
+    }
+    if (updatedRaw) {
+      setLib(toTracks(updatedRaw));
+    }
+    const nextName = album?.trim() || inspectedAlbum.tracks[0]?.folder || "Loose tracks";
+    setInspected((curTarget) =>
+      curTarget?.source === "library"
+        ? { ...curTarget, albumName: nextName }
+        : curTarget
+    );
+    setNote(
+      album
+        ? lock
+          ? `Assigned & locked to "${album}".`
+          : `Assigned to "${album}".`
+        : "Cleared manual album."
+    );
+  };
 
   const handleInspectPlay = (requestedTrackIdx = 0) => {
     if (!inspected) return;
@@ -1553,6 +1596,8 @@ useEffect(() => {
         onPlayTrackNext={(tr) => handleInspectTrackQueue(tr, "next")}
         onAddTrackQueue={(tr) => handleInspectTrackQueue(tr, "end")}
         onRemove={inspected?.source === "queue" ? handleInspectRemove : undefined}
+        existingAlbums={existingAlbums}
+        onSaveAlbum={handleInspectSaveAlbum}
       />
     </div>
   );
